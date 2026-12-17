@@ -146,15 +146,17 @@ public class DiscoveryResource {
                                     .connectTimeout(Duration.ofSeconds(5)).build();
                             HttpRequest hreq = HttpRequest.newBuilder(safeUri).timeout(Duration.ofSeconds(8)).GET().build();
                             HttpResponse<InputStream> hresp = hc.send(hreq, HttpResponse.BodyHandlers.ofInputStream());
-                            if (hresp.statusCode() < 400) {
-                                final int maxBytes = 2 * 1024 * 1024;
-                                byte[] raw;
-                                try (InputStream in = hresp.body()) {
-                                    raw = in.readNBytes(maxBytes + 1);
-                                }
-                                if (raw.length <= maxBytes) {
+                            try (InputStream in = hresp.body()) {
+                                if (hresp.statusCode() < 400) {
+                                    final int maxBytes = 2 * 1024 * 1024;
+                                    byte[] raw = in.readNBytes(maxBytes + 1);
+                                    if (raw.length > maxBytes) {
+                                        return Response.status(413)
+                                                .entity(Map.of("error", "La respuesta REST excede el limite de 2 MiB para descubrimiento automatico"))
+                                                .build();
+                                    }
                                     JsonNode root = objectMapper.readTree(raw);
-                                    Map<String, Map<String, Object>> mergedCols = new LinkedHashMap<>();
+                                    Map<String, Map<String, Object>> mergedCols = new TreeMap<>();
                                     if (root.isArray()) {
                                         if (root.isEmpty()) {
                                             emptyRestArray = true;
