@@ -139,6 +139,15 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    const onUnauthorized = () => {
+      setUser(null);
+      setLoginErr('Su sesion ha expirado. Inicie sesion nuevamente.');
+    };
+    window.addEventListener('nexus:unauthorized', onUnauthorized);
+    return () => window.removeEventListener('nexus:unauthorized', onUnauthorized);
+  }, []);
+
+  useEffect(() => {
     if (user) refreshAll();
   }, [user, refreshAll]);
 
