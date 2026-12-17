@@ -38,9 +38,9 @@ echo "[4/4] Verificando salud de nexus-core..."
 for i in $(seq 1 30); do
   if curl -fsS http://localhost:8080/q/health >/dev/null 2>&1; then
     echo "NEXUS INTELLIGENCE esta UP y listo!"
-    echo "  Portal Web:  http://$(hostname -I | awk '{print $1}')/"
+    echo "  Portal Web:  https://$(hostname -I | awk '{print $1}')/"
     echo "  API Core:    http://$(hostname -I | awk '{print $1}'):8080/swagger-ui"
-    echo "  Acceso init: admin@nexus.local / NexusAdmin2026! (cambiar tras primer ingreso)"
+    echo "  Acceso init: admin@nexus.local (consulte contrasena generada con: docker compose logs nexus-core | grep -A2 'Contrasena inicial')"
     exit 0
   fi
   sleep 2

@@ -6,7 +6,8 @@ COPY . .
 RUN npm run build
 
 FROM nginx:1.29-alpine
+RUN apk add --no-cache openssl && mkdir -p /etc/nginx/certs
 COPY --from=build /app/dist /usr/share/nginx/html
 COPY nginx.conf /etc/nginx/conf.d/default.conf
-EXPOSE 80
-CMD ["nginx", "-g", "daemon off;"]
+EXPOSE 80 443
+CMD ["/bin/sh", "-c", "if [ ! -f /etc/nginx/certs/tls.crt ] || [ ! -f /etc/nginx/certs/tls.key ]; then openssl req -x509 -nodes -days 365 -newkey rsa:2048 -keyout /etc/nginx/certs/tls.key -out /etc/nginx/certs/tls.crt -subj '/CN=nexus-intelligence.local'; fi && exec nginx -g 'daemon off;'"]
