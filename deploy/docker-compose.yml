@@ -22,7 +22,7 @@ services:
     container_name: nexus-ai
     restart: unless-stopped
     ports:
-      - "${NEXUS_AI_PORT:-8090}:8090"
+      - "127.0.0.1:${NEXUS_AI_PORT:-8090}:8090"
     healthcheck:
       test: ["CMD-SHELL", "python3 -c 'import urllib.request; urllib.request.urlopen(\"http://localhost:8090/health\")'"]
       interval: 10s
@@ -47,12 +47,12 @@ services:
       NEXUS_AI_URL: http://nexus-ai:8090
       NEXUS_LICENSE_PUBLIC_KEY: ${NEXUS_LICENSE_PUBLIC_KEY:-MCowBQYDK2VwAyEAymIYJrfvbS7u/G/bumIinjfvdflUtk4cXG9r9Yvn5ow=}
       NEXUS_LICENSE_FILE: ${NEXUS_LICENSE_FILE:-/etc/nexus/license.nlic}
-      NEXUS_JWT_SECRET: ${NEXUS_JWT_SECRET:-nexus-intelligence-v3-change-in-production-2026}
+      NEXUS_JWT_SECRET: ${NEXUS_JWT_SECRET:-}
       NEXUS_INIT_ADMIN_PASSWORD: ${NEXUS_INIT_ADMIN_PASSWORD:-}
     volumes:
       - ./demo-license.nlic:/etc/nexus/license.nlic:ro
     ports:
-      - "${NEXUS_CORE_PORT:-8080}:8080"
+      - "127.0.0.1:${NEXUS_CORE_PORT:-8080}:8080"
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://localhost:8080/q/health || exit 1"]
       interval: 10s
@@ -67,6 +67,8 @@ services:
     restart: unless-stopped
     depends_on:
       - nexus-core
+    environment:
+      NEXUS_WEB_TLS_PORT: ${NEXUS_WEB_TLS_PORT:-443}
     ports:
       - "${NEXUS_WEB_PORT:-80}:80"
       - "${NEXUS_WEB_TLS_PORT:-443}:443"

@@ -37,10 +37,14 @@ docker compose up -d --build
 echo "[4/4] Verificando salud de nexus-core..."
 for i in $(seq 1 30); do
   if curl -fsS http://localhost:8080/q/health >/dev/null 2>&1; then
+    HOST_IP="$(hostname -I | awk '{print $1}')"
+    TLS_PORT="${NEXUS_WEB_TLS_PORT:-443}"
+    PORT_SUFFIX=""
+    if [ "${TLS_PORT}" != "443" ]; then PORT_SUFFIX=":${TLS_PORT}"; fi
     echo "NEXUS INTELLIGENCE esta UP y listo!"
-    echo "  Portal Web:  https://$(hostname -I | awk '{print $1}')/"
-    echo "  API Core:    http://$(hostname -I | awk '{print $1}'):8080/swagger-ui"
-    echo "  Acceso init: admin@nexus.local (consulte contrasena generada con: docker compose logs nexus-core | grep -A2 'Contrasena inicial')"
+    echo "  Portal Web:  https://${HOST_IP}${PORT_SUFFIX}/"
+    echo "  Swagger UI:  https://${HOST_IP}${PORT_SUFFIX}/q/swagger-ui"
+    echo "  Acceso init: admin@nexus.local (consulte contrasena inicial: docker exec nexus-core cat /tmp/nexus-init-admin.pass)"
     exit 0
   fi
   sleep 2
