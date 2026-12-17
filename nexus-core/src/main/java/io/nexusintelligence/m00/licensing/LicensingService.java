@@ -67,11 +67,22 @@ public class LicensingService {
         if (envFp != null && !envFp.isBlank()) {
             return envFp.trim();
         }
-        // Persist a stable installation fingerprint in DB so container recreations keep the same node ID
+        // Persist a stable, non-editable installation fingerprint in nx_internal_secret
         if (dataSource != null) {
             try (Connection c = dataSource.getConnection()) {
+                try (PreparedStatement ddl = c.prepareStatement(
+                        "CREATE TABLE IF NOT EXISTS nx_internal_secret (secret_key VARCHAR(64) PRIMARY KEY, secret_value TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW())")) {
+                    ddl.execute();
+                }
+                String generated = computeMachineFingerprint();
+                try (PreparedStatement ins = c.prepareStatement(
+                        "INSERT INTO nx_internal_secret (secret_key, secret_value) VALUES ('host_fingerprint', ?) ON CONFLICT (secret_key) DO NOTHING")) {
+                    ins.setString(1, generated);
+                    ins.executeUpdate();
+                }
+                // Always read back the persisted value so concurrent first calls return the exact same fingerprint
                 try (PreparedStatement ps = c.prepareStatement(
-                        "SELECT config_value FROM nx_system_config WHERE config_key = 'license.host_fingerprint'")) {
+                        "SELECT secret_value FROM nx_internal_secret WHERE secret_key = 'host_fingerprint'")) {
                     try (ResultSet rs = ps.executeQuery()) {
                         if (rs.next()) {
                             String existing = rs.getString(1);
@@ -79,13 +90,6 @@ public class LicensingService {
                         }
                     }
                 }
-                String generated = computeMachineFingerprint();
-                try (PreparedStatement ins = c.prepareStatement(
-                        "INSERT INTO nx_system_config (config_key, category, config_value, description, updated_by) VALUES ('license.host_fingerprint', 'LICENSING', ?, 'Huella estable de instalacion para licencias M00', 'system') ON CONFLICT (config_key) DO NOTHING")) {
-                    ins.setString(1, generated);
-                    ins.executeUpdate();
-                }
-                return generated;
             } catch (Exception ignored) {
             }
         }

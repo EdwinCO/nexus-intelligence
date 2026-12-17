@@ -36,10 +36,51 @@ public class AuthService {
     ObjectMapper objectMapper;
 
     @ConfigProperty(name = "nexus.auth.jwt-secret")
-    String jwtSecret;
+    Optional<String> configuredJwtSecret;
 
     @ConfigProperty(name = "nexus.auth.init-admin-password")
     Optional<String> initAdminPassword;
+
+    @ConfigProperty(name = "nexus.auth.init-password-file", defaultValue = "/tmp/nexus-init-admin.pass")
+    String initPasswordFile;
+
+    private volatile String resolvedJwtSecret;
+
+    private String getJwtSecret() {
+        if (resolvedJwtSecret != null) return resolvedJwtSecret;
+        if (configuredJwtSecret != null && configuredJwtSecret.isPresent() && !configuredJwtSecret.get().isBlank()) {
+            resolvedJwtSecret = configuredJwtSecret.get().trim();
+            return resolvedJwtSecret;
+        }
+        try (Connection c = dataSource.getConnection()) {
+            try (PreparedStatement ddl = c.prepareStatement(
+                    "CREATE TABLE IF NOT EXISTS nx_internal_secret (secret_key VARCHAR(64) PRIMARY KEY, secret_value TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW())")) {
+                ddl.execute();
+            }
+            byte[] keyBytes = new byte[32];
+            new SecureRandom().nextBytes(keyBytes);
+            String candidate = Base64.getUrlEncoder().withoutPadding().encodeToString(keyBytes);
+            try (PreparedStatement ins = c.prepareStatement(
+                    "INSERT INTO nx_internal_secret (secret_key, secret_value) VALUES ('jwt_signing_secret', ?) ON CONFLICT (secret_key) DO NOTHING")) {
+                ins.setString(1, candidate);
+                ins.executeUpdate();
+            }
+            try (PreparedStatement sel = c.prepareStatement(
+                    "SELECT secret_value FROM nx_internal_secret WHERE secret_key = 'jwt_signing_secret'")) {
+                try (ResultSet rs = sel.executeQuery()) {
+                    if (rs.next()) {
+                        resolvedJwtSecret = rs.getString(1);
+                        return resolvedJwtSecret;
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        byte[] fallback = new byte[32];
+        new SecureRandom().nextBytes(fallback);
+        resolvedJwtSecret = Base64.getUrlEncoder().withoutPadding().encodeToString(fallback);
+        return resolvedJwtSecret;
+    }
 
     void seedAdmin(@Observes StartupEvent ev) {
         try (Connection c = dataSource.getConnection();
@@ -50,11 +91,14 @@ public class AuthService {
                         .orElseGet(this::generateRandomPassword);
                 createUser("org-default", "admin@nexus.local", "Administrador NEXUS", "ADMIN", adminPass, "system");
                 if (initAdminPassword.isEmpty() || initAdminPassword.get().isBlank()) {
-                    System.out.println("====================================================================");
-                    System.out.println("NEXUS INTELLIGENCE — Contrasena inicial generada para admin@nexus.local:");
-                    System.out.println("  " + adminPass);
-                    System.out.println("Cambiela o configure NEXUS_INIT_ADMIN_PASSWORD en el primer despliegue.");
-                    System.out.println("====================================================================");
+                    java.nio.file.Path passPath = java.nio.file.Path.of(initPasswordFile);
+                    java.nio.file.Files.writeString(passPath, adminPass + "\n", StandardCharsets.UTF_8);
+                    try {
+                        java.nio.file.Files.setPosixFilePermissions(passPath,
+                                java.nio.file.attribute.PosixFilePermissions.fromString("rw-------"));
+                    } catch (UnsupportedOperationException ignored) {
+                    }
+                    System.out.println("NEXUS INTELLIGENCE: contrasena inicial de admin@nexus.local guardada con permisos 0600 en " + passPath.toAbsolutePath());
                 }
             }
         } catch (Exception ignored) {
@@ -73,7 +117,7 @@ public class AuthService {
             if (parts.length != 3) return null;
             String signingInput = parts[0] + "." + parts[1];
             Mac mac = Mac.getInstance("HmacSHA256");
-            mac.init(new SecretKeySpec(jwtSecret.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
+            mac.init(new SecretKeySpec(getJwtSecret().getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
             byte[] expectedSig = mac.doFinal(signingInput.getBytes(StandardCharsets.UTF_8));
             byte[] actualSig = Base64.getUrlDecoder().decode(parts[2]);
             if (!MessageDigest.isEqual(expectedSig, actualSig)) {
@@ -199,7 +243,7 @@ public class AuthService {
         String payload = enc.encodeToString(payloadJson.getBytes(StandardCharsets.UTF_8));
         String signingInput = header + "." + payload;
         Mac mac = Mac.getInstance("HmacSHA256");
-        mac.init(new SecretKeySpec(jwtSecret.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
+        mac.init(new SecretKeySpec(getJwtSecret().getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
         String sig = enc.encodeToString(mac.doFinal(signingInput.getBytes(StandardCharsets.UTF_8)));
         return signingInput + "." + sig;
     }
