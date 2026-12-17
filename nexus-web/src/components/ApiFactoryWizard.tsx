@@ -60,13 +60,13 @@ export default function ApiFactoryWizard({
   };
 
   const publishApi = async () => {
-    if (!sourceId || !currentAsset) return;
+    if (!currentAsset || selectedCols.length === 0) return;
     onBusy('Compilando AST seguro, generando OpenAPI 3.1 y publicando...');
     try {
       const res = await apiFetch('/api/v1/apis', {
         method: 'POST',
         body: JSON.stringify({
-          sourceId,
+          sourceId: currentAsset.sourceId,
           assetId: currentAsset.id,
           environment,
           name: apiName,
@@ -149,7 +149,12 @@ export default function ApiFactoryWizard({
               <label className="text-xs font-semibold text-slate-700">Filtrar por fuente:</label>
               <select
                 value={sourceId}
-                onChange={(e) => setSourceId(e.target.value)}
+                onChange={(e) => {
+                  setSourceId(e.target.value);
+                  setAssetId('');
+                  setSelectedCols([]);
+                  setMaskedCols([]);
+                }}
                 className="text-xs border border-slate-300 rounded-lg px-2.5 py-1.5"
               >
                 <option value="">Todas las fuentes ({sources.length})</option>
@@ -222,7 +227,13 @@ export default function ApiFactoryWizard({
             </div>
             <div className="flex justify-end gap-2">
               <button onClick={() => setStep(1)} className="px-3 py-1.5 text-xs bg-slate-100 rounded-lg">Atras</button>
-              <button onClick={() => setStep(3)} className="px-3 py-1.5 text-xs font-semibold bg-blue-600 text-white rounded-lg">Siguiente: Contrato y Gobierno</button>
+              <button
+                disabled={selectedCols.length === 0}
+                onClick={() => setStep(3)}
+                className="px-3 py-1.5 text-xs font-semibold bg-blue-600 text-white rounded-lg disabled:opacity-40"
+              >
+                Siguiente: Contrato y Gobierno
+              </button>
             </div>
           </div>
         )}

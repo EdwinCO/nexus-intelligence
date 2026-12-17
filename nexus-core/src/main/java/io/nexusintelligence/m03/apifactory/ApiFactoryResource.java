@@ -6,6 +6,8 @@ import io.nexusintelligence.m00.licensing.LicensingService;
 import io.nexusintelligence.m01.connectors.SourceResource;
 import io.nexusintelligence.m12.audit.AuditService;
 import io.nexusintelligence.m12.audit.SystemConfigResource;
+import io.nexusintelligence.security.AuthService;
+import io.nexusintelligence.security.EgressGuard;
 import jakarta.inject.Inject;
 import jakarta.ws.rs.*;
 import jakarta.ws.rs.core.Context;
@@ -14,7 +16,14 @@ import jakarta.ws.rs.core.Response;
 import jakarta.ws.rs.core.UriInfo;
 
 import javax.sql.DataSource;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.sql.*;
+import java.time.Duration;
 import java.util.*;
 import java.util.regex.Pattern;
 
@@ -39,6 +48,9 @@ public class ApiFactoryResource {
 
     @Inject
     SystemConfigResource configResource;
+
+    @Inject
+    AuthService authService;
 
     @GET
     public Response list() {
@@ -88,6 +100,13 @@ public class ApiFactoryResource {
 
             Map<String, Object> descriptor = body.get("descriptor") instanceof Map<?, ?> m
                     ? objectMapper.convertValue(m, LinkedHashMap.class) : new LinkedHashMap<>();
+
+            // Enforce explicit projection: never allow empty column list (prevents unintended SELECT *)
+            Object projObj = descriptor.get("projection");
+            if (!(projObj instanceof List<?> projList) || projList.isEmpty()) {
+                return Response.status(Response.Status.BAD_REQUEST)
+                        .entity(Map.of("error", "Debe seleccionar al menos una columna explicita en la proyeccion")).build();
+            }
 
             // Determine initial status based on environment governance rule (configurable in UI!)
             String cfgKey = "governance." + env.toLowerCase() + ".require_approval";
@@ -180,7 +199,9 @@ public class ApiFactoryResource {
                                    @Context UriInfo uriInfo,
                                    @QueryParam("limit") @DefaultValue("25") int limit,
                                    @QueryParam("offset") @DefaultValue("0") int offset,
-                                   @HeaderParam("X-Correlation-Id") String corrHeader) {
+                                   @HeaderParam("X-Correlation-Id") String corrHeader,
+                                   @HeaderParam("X-Nexus-Api-Key") String apiKeyHeader,
+                                   @HeaderParam("Authorization") String authHeader) {
         String correlationId = corrHeader != null && !corrHeader.isBlank() ? corrHeader : UUID.randomUUID().toString();
         if (!licensingService.isModuleEnabled("M10")) {
             return Response.status(Response.Status.PAYMENT_REQUIRED)
@@ -190,123 +211,210 @@ public class ApiFactoryResource {
 
         String route = normalizeRoute(rawRoute);
         long t0 = System.currentTimeMillis();
-        try (Connection ctrl = dataSource.getConnection();
-             PreparedStatement ps = ctrl.prepareStatement(
-                     "SELECT a.*, s.connector_type, s.config_json FROM nx_service_api a JOIN nx_source s ON s.id = a.source_id WHERE a.route_path = ? ORDER BY a.created_at DESC LIMIT 1")) {
-            ps.setString(1, route);
-            try (ResultSet rs = ps.executeQuery()) {
-                if (!rs.next()) {
-                    return Response.status(Response.Status.NOT_FOUND)
-                            .header("X-Correlation-Id", correlationId)
-                            .entity(Map.of("error", "Ruta no publicada en NEXUS Gateway", "route", route, "correlationId", correlationId)).build();
-                }
-                String apiId = rs.getString("id");
-                String status = rs.getString("status");
-                if (!"PUBLISHED".equals(status)) {
-                    return Response.status(Response.Status.FORBIDDEN)
-                            .header("X-Correlation-Id", correlationId)
-                            .entity(Map.of("error", "Servicio no publicado (estado actual: " + status + ")", "correlationId", correlationId)).build();
-                }
+        try (Connection ctrl = dataSource.getConnection()) {
+            // Authenticate consumer: require valid X-Nexus-Api-Key OR valid Bearer JWT session
+            if (!isGatewayAuthorized(ctrl, apiKeyHeader, authHeader)) {
+                return Response.status(Response.Status.UNAUTHORIZED)
+                        .header("X-Correlation-Id", correlationId)
+                        .entity(Map.of("error", "Se requiere clave X-Nexus-Api-Key activa o token Bearer valido", "correlationId", correlationId)).build();
+            }
 
-                String connType = rs.getString("connector_type");
-                JsonNode srcCfg = objectMapper.readTree(rs.getString("config_json"));
-                JsonNode desc = objectMapper.readTree(rs.getString("descriptor_json"));
-
-                int maxPage = Integer.parseInt(configResource.getValue("gateway.max_page_size", "200"));
-                int safeLimit = Math.max(1, Math.min(limit, maxPage));
-                int safeOffset = Math.max(0, offset);
-
-                List<Map<String, Object>> rows = new ArrayList<>();
-                if (Set.of("POSTGRESQL", "ORACLE", "SQLSERVER", "MYSQL", "MARIADB").contains(connType)) {
-                    String schema = desc.path("schemaName").asText("public");
-                    String table = desc.path("assetName").asText("");
-                    if (!SAFE_IDENT.matcher(table).matches() || (!schema.isBlank() && !SAFE_IDENT.matcher(schema).matches())) {
-                        return Response.status(Response.Status.BAD_REQUEST)
-                                .entity(Map.of("error", "Identificador de activo rechazado por compilador AST", "correlationId", correlationId)).build();
+            // Prefer latest PUBLISHED definition so a newer PENDING_APPROVAL version does not block active routes
+            try (PreparedStatement ps = ctrl.prepareStatement(
+                    "SELECT a.*, s.connector_type, s.config_json FROM nx_service_api a JOIN nx_source s ON s.id = a.source_id WHERE a.route_path = ? ORDER BY CASE WHEN a.status = 'PUBLISHED' THEN 0 ELSE 1 END, a.created_at DESC LIMIT 1")) {
+                ps.setString(1, route);
+                try (ResultSet rs = ps.executeQuery()) {
+                    if (!rs.next()) {
+                        return Response.status(Response.Status.NOT_FOUND)
+                                .header("X-Correlation-Id", correlationId)
+                                .entity(Map.of("error", "Ruta no publicada en NEXUS Gateway", "route", route, "correlationId", correlationId)).build();
+                    }
+                    String apiId = rs.getString("id");
+                    String status = rs.getString("status");
+                    if (!"PUBLISHED".equals(status)) {
+                        return Response.status(Response.Status.FORBIDDEN)
+                                .header("X-Correlation-Id", correlationId)
+                                .entity(Map.of("error", "Servicio no publicado (estado actual: " + status + ")", "correlationId", correlationId)).build();
                     }
 
-                    List<String> allowedCols = new ArrayList<>();
-                    desc.path("projection").forEach(n -> {
-                        String col = n.asText();
-                        if (SAFE_IDENT.matcher(col).matches()) allowedCols.add(col);
-                    });
-                    Set<String> maskedCols = new HashSet<>();
-                    desc.path("maskedColumns").forEach(n -> maskedCols.add(n.asText().toLowerCase()));
+                    String connType = rs.getString("connector_type");
+                    JsonNode srcCfg = objectMapper.readTree(rs.getString("config_json"));
+                    JsonNode desc = objectMapper.readTree(rs.getString("descriptor_json"));
 
-                    String selectCols = allowedCols.isEmpty() ? "*" : String.join(", ", allowedCols);
-                    String qualifiedTable = schema.isBlank() ? table : schema + "." + table;
+                    int maxPage = Integer.parseInt(configResource.getValue("gateway.max_page_size", "200"));
+                    int safeLimit = Math.max(1, Math.min(limit, maxPage));
+                    int safeOffset = Math.max(0, offset);
 
-                    // Safe parameterized filter binding from query params matching allowed columns
-                    StringBuilder where = new StringBuilder();
-                    List<String> bindValues = new ArrayList<>();
-                    for (String col : allowedCols) {
-                        String val = uriInfo.getQueryParameters().getFirst(col);
-                        if (val != null && !val.isBlank()) {
-                            where.append(where.isEmpty() ? " WHERE " : " AND ")
-                                    .append("CAST(").append(col).append(" AS TEXT) = ?");
-                            bindValues.add(val);
+                    List<Map<String, Object>> rows = new ArrayList<>();
+                    if (Set.of("POSTGRESQL", "ORACLE", "SQLSERVER", "MYSQL", "MARIADB").contains(connType)) {
+                        String schema = desc.path("schemaName").asText("public");
+                        String table = desc.path("assetName").asText("");
+                        if (!SAFE_IDENT.matcher(table).matches() || (!schema.isBlank() && !SAFE_IDENT.matcher(schema).matches())) {
+                            return Response.status(Response.Status.BAD_REQUEST)
+                                    .entity(Map.of("error", "Identificador de activo rechazado por compilador AST", "correlationId", correlationId)).build();
                         }
-                    }
 
-                    String sql = "SELECT " + selectCols + " FROM " + qualifiedTable + where + " LIMIT ? OFFSET ?";
-                    boolean useCtrl = srcCfg.path("useControlDb").asBoolean(false);
-                    Connection target = useCtrl ? ctrl
-                            : DriverManager.getConnection(SourceResource.buildJdbcUrl(connType, srcCfg),
-                            srcCfg.path("username").asText(""), srcCfg.path("password").asText(""));
-                    try (PreparedStatement qps = target.prepareStatement(sql)) {
-                        int idx = 1;
-                        for (String v : bindValues) qps.setString(idx++, v);
-                        qps.setInt(idx++, safeLimit);
-                        qps.setInt(idx, safeOffset);
-                        try (ResultSet qrs = qps.executeQuery()) {
-                            ResultSetMetaData md = qrs.getMetaData();
-                            int cc = md.getColumnCount();
-                            while (qrs.next()) {
-                                Map<String, Object> item = new LinkedHashMap<>();
-                                for (int i = 1; i <= cc; i++) {
-                                    String cn = md.getColumnLabel(i);
-                                    Object val = qrs.getObject(i);
-                                    if (maskedCols.contains(cn.toLowerCase()) && val != null) {
-                                        item.put(cn, maskValue(val.toString()));
-                                    } else {
-                                        item.put(cn, val);
-                                    }
-                                }
-                                rows.add(item);
+                        List<String> allowedCols = new ArrayList<>();
+                        desc.path("projection").forEach(n -> {
+                            String col = n.asText();
+                            if (SAFE_IDENT.matcher(col).matches()) allowedCols.add(col);
+                        });
+                        if (allowedCols.isEmpty()) {
+                            return Response.status(Response.Status.BAD_REQUEST)
+                                    .header("X-Correlation-Id", correlationId)
+                                    .entity(Map.of("error", "El contrato no tiene columnas autorizadas en la proyeccion", "correlationId", correlationId)).build();
+                        }
+                        Set<String> maskedCols = new HashSet<>();
+                        desc.path("maskedColumns").forEach(n -> maskedCols.add(n.asText().toLowerCase()));
+
+                        String selectCols = String.join(", ", allowedCols);
+                        String qualifiedTable = schema.isBlank() ? table : schema + "." + table;
+
+                        // Dialect-aware safe parameterized filter binding
+                        String castType = switch (connType) {
+                            case "ORACLE", "SQLSERVER" -> "VARCHAR(4000)";
+                            case "MYSQL", "MARIADB" -> "CHAR";
+                            default -> "TEXT";
+                        };
+                        StringBuilder where = new StringBuilder();
+                        List<String> bindValues = new ArrayList<>();
+                        for (String col : allowedCols) {
+                            String val = uriInfo.getQueryParameters().getFirst(col);
+                            if (val != null && !val.isBlank()) {
+                                where.append(where.isEmpty() ? " WHERE " : " AND ")
+                                        .append("CAST(").append(col).append(" AS ").append(castType).append(") = ?");
+                                bindValues.add(val);
                             }
                         }
-                    } finally {
-                        if (!useCtrl && target != null) target.close();
+
+                        // Dialect-aware pagination
+                        String sql;
+                        boolean offsetFirst = false;
+                        if ("ORACLE".equals(connType)) {
+                            sql = "SELECT " + selectCols + " FROM " + qualifiedTable + where + " OFFSET ? ROWS FETCH NEXT ? ROWS ONLY";
+                            offsetFirst = true;
+                        } else if ("SQLSERVER".equals(connType)) {
+                            sql = "SELECT " + selectCols + " FROM " + qualifiedTable + where + " ORDER BY 1 OFFSET ? ROWS FETCH NEXT ? ROWS ONLY";
+                            offsetFirst = true;
+                        } else {
+                            sql = "SELECT " + selectCols + " FROM " + qualifiedTable + where + " LIMIT ? OFFSET ?";
+                        }
+
+                        boolean useCtrl = srcCfg.path("useControlDb").asBoolean(false);
+                        Connection target = useCtrl ? ctrl
+                                : DriverManager.getConnection(SourceResource.buildJdbcUrl(connType, srcCfg),
+                                srcCfg.path("username").asText(""), srcCfg.path("password").asText(""));
+                        try (PreparedStatement qps = target.prepareStatement(sql)) {
+                            int idx = 1;
+                            for (String v : bindValues) qps.setString(idx++, v);
+                            if (offsetFirst) {
+                                qps.setInt(idx++, safeOffset);
+                                qps.setInt(idx, safeLimit);
+                            } else {
+                                qps.setInt(idx++, safeLimit);
+                                qps.setInt(idx, safeOffset);
+                            }
+                            try (ResultSet qrs = qps.executeQuery()) {
+                                ResultSetMetaData md = qrs.getMetaData();
+                                int cc = md.getColumnCount();
+                                while (qrs.next()) {
+                                    Map<String, Object> item = new LinkedHashMap<>();
+                                    for (int i = 1; i <= cc; i++) {
+                                        String cn = md.getColumnLabel(i);
+                                        Object val = qrs.getObject(i);
+                                        if (maskedCols.contains(cn.toLowerCase()) && val != null) {
+                                            item.put(cn, maskValue(val.toString()));
+                                        } else {
+                                            item.put(cn, val);
+                                        }
+                                    }
+                                    rows.add(item);
+                                }
+                            }
+                        } finally {
+                            if (!useCtrl && target != null) target.close();
+                        }
+                    } else if ("REST".equals(connType)) {
+                        String baseUrl = srcCfg.path("baseUrl").asText("");
+                        String allowedHosts = configResource.getValue("security.egress.allowed_hosts", "");
+                        URI targetUri = EgressGuard.validateOutboundUrl(baseUrl, false, allowedHosts);
+                        HttpClient hc = HttpClient.newBuilder()
+                                .version(HttpClient.Version.HTTP_1_1)
+                                .followRedirects(HttpClient.Redirect.NEVER)
+                                .connectTimeout(Duration.ofSeconds(5)).build();
+                        HttpRequest hreq = HttpRequest.newBuilder(targetUri)
+                                .timeout(Duration.ofSeconds(10)).GET().build();
+                        HttpResponse<String> hresp = hc.send(hreq, HttpResponse.BodyHandlers.ofString());
+                        if (hresp.statusCode() >= 400) {
+                            return Response.status(Response.Status.BAD_GATEWAY)
+                                    .header("X-Correlation-Id", correlationId)
+                                    .entity(Map.of("error", "El servicio REST origen respondio HTTP " + hresp.statusCode(), "correlationId", correlationId)).build();
+                        }
+                        JsonNode bodyNode = objectMapper.readTree(hresp.body());
+                        if (bodyNode.isArray()) {
+                            int count = 0;
+                            for (JsonNode n : bodyNode) {
+                                if (count++ >= safeLimit) break;
+                                rows.add(objectMapper.convertValue(n, LinkedHashMap.class));
+                            }
+                        } else if (bodyNode.isObject()) {
+                            rows.add(objectMapper.convertValue(bodyNode, LinkedHashMap.class));
+                        }
+                    } else {
+                        return Response.status(501)
+                                .header("X-Correlation-Id", correlationId)
+                                .entity(Map.of("error", "Ejecucion directa en Gateway no implementada aun para conector " + connType, "correlationId", correlationId)).build();
                     }
-                } else {
-                    rows.add(Map.of("info", "Respuesta ejecutada desde conector " + connType, "route", route, "status", "OK"));
-                }
 
-                long elapsed = System.currentTimeMillis() - t0;
-                try (PreparedStatement upd = ctrl.prepareStatement(
-                        "UPDATE nx_service_api SET call_count = call_count + 1, avg_latency_ms = CASE WHEN call_count = 0 THEN ? ELSE ((avg_latency_ms * call_count) + ?) / (call_count + 1) END WHERE id = ?")) {
-                    upd.setDouble(1, elapsed);
-                    upd.setDouble(2, elapsed);
-                    upd.setString(3, apiId);
-                    upd.executeUpdate();
-                }
+                    long elapsed = System.currentTimeMillis() - t0;
+                    try (PreparedStatement upd = ctrl.prepareStatement(
+                            "UPDATE nx_service_api SET call_count = call_count + 1, avg_latency_ms = CASE WHEN call_count = 0 THEN ? ELSE ((avg_latency_ms * call_count) + ?) / (call_count + 1) END WHERE id = ?")) {
+                        upd.setDouble(1, elapsed);
+                        upd.setDouble(2, elapsed);
+                        upd.setString(3, apiId);
+                        upd.executeUpdate();
+                    }
 
-                return Response.ok(Map.of(
-                        "correlationId", correlationId,
-                        "service", rs.getString("name"),
-                        "version", rs.getString("version"),
-                        "count", rows.size(),
-                        "limit", safeLimit,
-                        "offset", safeOffset,
-                        "latencyMs", elapsed,
-                        "data", rows
-                )).header("X-Correlation-Id", correlationId).build();
+                    return Response.ok(Map.of(
+                            "correlationId", correlationId,
+                            "service", rs.getString("name"),
+                            "version", rs.getString("version"),
+                            "count", rows.size(),
+                            "limit", safeLimit,
+                            "offset", safeOffset,
+                            "latencyMs", elapsed,
+                            "data", rows
+                    )).header("X-Correlation-Id", correlationId).build();
+                }
             }
         } catch (Exception e) {
             return Response.serverError()
                     .header("X-Correlation-Id", correlationId)
                     .entity(Map.of("error", "Error en runtime deterministico: " + e.getMessage(), "correlationId", correlationId)).build();
         }
+    }
+
+    private boolean isGatewayAuthorized(Connection ctrl, String apiKeyHeader, String authHeader) {
+        if (authHeader != null && authHeader.startsWith("Bearer ")) {
+            if (authService.verifyJwt(authHeader.substring(7).trim()) != null) {
+                return true;
+            }
+        }
+        if (apiKeyHeader != null && !apiKeyHeader.isBlank()) {
+            try {
+                String hash = Base64.getEncoder().encodeToString(
+                        MessageDigest.getInstance("SHA-256").digest(apiKeyHeader.trim().getBytes(StandardCharsets.UTF_8)));
+                try (PreparedStatement ps = ctrl.prepareStatement(
+                        "SELECT id FROM nx_consumer_app WHERE api_key_hash = ? AND status = 'ACTIVE' LIMIT 1")) {
+                    ps.setString(1, hash);
+                    try (ResultSet rs = ps.executeQuery()) {
+                        return rs.next();
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        return false;
     }
 
     private String maskValue(String v) {
