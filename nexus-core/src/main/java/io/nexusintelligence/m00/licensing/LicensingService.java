@@ -63,9 +63,39 @@ public class LicensingService {
     }
 
     public String getHostFingerprint() {
+        String envFp = System.getenv("NEXUS_HOST_FINGERPRINT");
+        if (envFp != null && !envFp.isBlank()) {
+            return envFp.trim();
+        }
+        // Persist a stable installation fingerprint in DB so container recreations keep the same node ID
+        if (dataSource != null) {
+            try (Connection c = dataSource.getConnection()) {
+                try (PreparedStatement ps = c.prepareStatement(
+                        "SELECT config_value FROM nx_system_config WHERE config_key = 'license.host_fingerprint'")) {
+                    try (ResultSet rs = ps.executeQuery()) {
+                        if (rs.next()) {
+                            String existing = rs.getString(1);
+                            if (existing != null && !existing.isBlank()) return existing;
+                        }
+                    }
+                }
+                String generated = computeMachineFingerprint();
+                try (PreparedStatement ins = c.prepareStatement(
+                        "INSERT INTO nx_system_config (config_key, category, config_value, description, updated_by) VALUES ('license.host_fingerprint', 'LICENSING', ?, 'Huella estable de instalacion para licencias M00', 'system') ON CONFLICT (config_key) DO NOTHING")) {
+                    ins.setString(1, generated);
+                    ins.executeUpdate();
+                }
+                return generated;
+            } catch (Exception ignored) {
+            }
+        }
+        return computeMachineFingerprint();
+    }
+
+    private String computeMachineFingerprint() {
         try {
             String host = InetAddress.getLocalHost().getHostName();
-            String raw = host + "|" + System.getProperty("os.name") + "|" + System.getProperty("os.arch");
+            String raw = host + "|" + System.getProperty("os.name") + "|" + System.getProperty("os.arch") + "|" + UUID.randomUUID();
             MessageDigest md = MessageDigest.getInstance("SHA-256");
             byte[] h = md.digest(raw.getBytes(StandardCharsets.UTF_8));
             StringBuilder sb = new StringBuilder("NXFP-");
@@ -175,23 +205,33 @@ public class LicensingService {
             return check;
         }
         try (Connection c = dataSource.getConnection()) {
-            try (PreparedStatement off = c.prepareStatement("UPDATE nx_license SET active = FALSE WHERE active = TRUE")) {
-                off.executeUpdate();
-            }
-            String sql = """
-                    INSERT INTO nx_license (id, license_id, customer_name, customer_tax_id, tier, envelope_json, payload_json, activated_by, active)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, TRUE)
-                    """;
-            try (PreparedStatement ps = c.prepareStatement(sql)) {
-                ps.setString(1, "lic-" + UUID.randomUUID().toString().substring(0, 8));
-                ps.setString(2, (String) check.get("licenseId"));
-                ps.setString(3, (String) check.get("customerName"));
-                ps.setString(4, (String) check.get("customerTaxId"));
-                ps.setString(5, (String) check.get("tier"));
-                ps.setString(6, envelopeJson);
-                ps.setString(7, (String) check.get("payloadJson"));
-                ps.setString(8, actor);
-                ps.executeUpdate();
+            boolean prevAuto = c.getAutoCommit();
+            c.setAutoCommit(false);
+            try {
+                try (PreparedStatement off = c.prepareStatement("UPDATE nx_license SET active = FALSE WHERE active = TRUE")) {
+                    off.executeUpdate();
+                }
+                String sql = """
+                        INSERT INTO nx_license (id, license_id, customer_name, customer_tax_id, tier, envelope_json, payload_json, activated_by, active)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, TRUE)
+                        """;
+                try (PreparedStatement ps = c.prepareStatement(sql)) {
+                    ps.setString(1, "lic-" + UUID.randomUUID().toString().substring(0, 8));
+                    ps.setString(2, (String) check.get("licenseId"));
+                    ps.setString(3, (String) check.get("customerName"));
+                    ps.setString(4, (String) check.get("customerTaxId"));
+                    ps.setString(5, (String) check.get("tier"));
+                    ps.setString(6, envelopeJson);
+                    ps.setString(7, (String) check.get("payloadJson"));
+                    ps.setString(8, actor);
+                    ps.executeUpdate();
+                }
+                c.commit();
+            } catch (Exception ex) {
+                try { c.rollback(); } catch (Exception ignored) {}
+                throw ex;
+            } finally {
+                try { c.setAutoCommit(prevAuto); } catch (Exception ignored) {}
             }
         } catch (Exception e) {
             throw new RuntimeException("Error guardando licencia: " + e.getMessage(), e);

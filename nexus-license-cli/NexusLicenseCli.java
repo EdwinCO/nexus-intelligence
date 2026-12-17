@@ -67,6 +67,15 @@ public class NexusLicenseCli {
         Path pubPath = outDir.resolve("nexus-issuer.pub");
 
         Files.writeString(privPath, privB64 + "\n", StandardCharsets.UTF_8);
+        try {
+            Files.setPosixFilePermissions(privPath, java.nio.file.attribute.PosixFilePermissions.fromString("rw-------"));
+        } catch (UnsupportedOperationException ignored) {
+            // Non-POSIX filesystem (e.g. Windows); restrict via File API
+            privPath.toFile().setReadable(false, false);
+            privPath.toFile().setReadable(true, true);
+            privPath.toFile().setWritable(false, false);
+            privPath.toFile().setWritable(true, true);
+        }
         Files.writeString(pubPath, pubB64 + "\n", StandardCharsets.UTF_8);
 
         System.out.println("Par de llaves Ed25519 generado:");
