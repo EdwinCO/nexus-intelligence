@@ -101,11 +101,18 @@ public class ApiFactoryResource {
             Map<String, Object> descriptor = body.get("descriptor") instanceof Map<?, ?> m
                     ? objectMapper.convertValue(m, LinkedHashMap.class) : new LinkedHashMap<>();
 
-            // Enforce explicit projection: never allow empty column list (prevents unintended SELECT *)
+            // Enforce explicit projection with valid AST identifiers (prevents unintended SELECT * or un-executable JDBC APIs)
             Object projObj = descriptor.get("projection");
             if (!(projObj instanceof List<?> projList) || projList.isEmpty()) {
                 return Response.status(Response.Status.BAD_REQUEST)
                         .entity(Map.of("error", "Debe seleccionar al menos una columna explicita en la proyeccion")).build();
+            }
+            for (Object colObj : projList) {
+                String col = String.valueOf(colObj);
+                if (!SAFE_IDENT.matcher(col).matches()) {
+                    return Response.status(Response.Status.BAD_REQUEST)
+                            .entity(Map.of("error", "Identificador de columna no permitido por AST: " + col)).build();
+                }
             }
 
             // Determine initial status based on environment governance rule (configurable in UI!)
@@ -165,21 +172,43 @@ public class ApiFactoryResource {
     @POST
     @Path("/{id}/transition")
     public Response transition(@PathParam("id") String id, Map<String, String> body,
-                               @HeaderParam("X-Nexus-Actor") @DefaultValue("admin@nexus.local") String actor) {
+                               @HeaderParam("X-Nexus-Actor") @DefaultValue("admin@nexus.local") String actor,
+                               @HeaderParam("X-Nexus-Role") @DefaultValue("") String role) {
         String targetStatus = body.getOrDefault("status", "PUBLISHED").toUpperCase();
         String reason = body.getOrDefault("reason", "Cambio de estado desde gobierno");
         if (!Set.of("PUBLISHED", "SUSPENDED", "DEPRECATED", "PENDING_APPROVAL").contains(targetStatus)) {
             return Response.status(Response.Status.BAD_REQUEST).entity(Map.of("error", "Estado no permitido")).build();
         }
-        try (Connection c = dataSource.getConnection();
-             PreparedStatement ps = c.prepareStatement(
-                     "UPDATE nx_service_api SET status = ?, approved_by = CASE WHEN ? = 'PUBLISHED' THEN ? ELSE approved_by END, approved_at = CASE WHEN ? = 'PUBLISHED' THEN NOW() ELSE approved_at END WHERE id = ?")) {
-            ps.setString(1, targetStatus);
-            ps.setString(2, targetStatus);
-            ps.setString(3, actor);
-            ps.setString(4, targetStatus);
-            ps.setString(5, id);
-            if (ps.executeUpdate() == 0) return Response.status(Response.Status.NOT_FOUND).build();
+        try (Connection c = dataSource.getConnection()) {
+            String apiEnv = "DEV";
+            String createdBy = "";
+            try (PreparedStatement sel = c.prepareStatement("SELECT environment, created_by FROM nx_service_api WHERE id = ?")) {
+                sel.setString(1, id);
+                try (ResultSet rs = sel.executeQuery()) {
+                    if (!rs.next()) return Response.status(Response.Status.NOT_FOUND).build();
+                    apiEnv = rs.getString("environment");
+                    createdBy = rs.getString("created_by");
+                }
+            }
+            if ("PUBLISHED".equals(targetStatus) && !"DEV".equalsIgnoreCase(apiEnv)) {
+                if (!"ADMIN".equalsIgnoreCase(role) && !"STEWARD".equalsIgnoreCase(role)) {
+                    return Response.status(Response.Status.FORBIDDEN)
+                            .entity(Map.of("error", "Aprobar servicios en " + apiEnv + " requiere rol ADMIN o STEWARD")).build();
+                }
+                if (createdBy != null && createdBy.equalsIgnoreCase(actor) && !"ADMIN".equalsIgnoreCase(role)) {
+                    return Response.status(Response.Status.FORBIDDEN)
+                            .entity(Map.of("error", "Separacion de funciones: no puede aprobar su propia API en " + apiEnv)).build();
+                }
+            }
+            try (PreparedStatement ps = c.prepareStatement(
+                    "UPDATE nx_service_api SET status = ?, approved_by = CASE WHEN ? = 'PUBLISHED' THEN ? ELSE approved_by END, approved_at = CASE WHEN ? = 'PUBLISHED' THEN NOW() ELSE approved_at END WHERE id = ?")) {
+                ps.setString(1, targetStatus);
+                ps.setString(2, targetStatus);
+                ps.setString(3, actor);
+                ps.setString(4, targetStatus);
+                ps.setString(5, id);
+                ps.executeUpdate();
+            }
 
             auditService.record("org-default", actor, "API_TRANSITION", "SERVICE_API", id,
                     reason, null, "{\"status\":\"" + targetStatus + "\"}", null);
@@ -350,15 +379,27 @@ public class ApiFactoryResource {
                                     .header("X-Correlation-Id", correlationId)
                                     .entity(Map.of("error", "El servicio REST origen respondio HTTP " + hresp.statusCode(), "correlationId", correlationId)).build();
                         }
+                        Set<String> allowedRestCols = new LinkedHashSet<>();
+                        desc.path("projection").forEach(n -> allowedRestCols.add(n.asText()));
+                        Set<String> maskedRestCols = new HashSet<>();
+                        desc.path("maskedColumns").forEach(n -> maskedRestCols.add(n.asText().toLowerCase()));
+
                         JsonNode bodyNode = objectMapper.readTree(hresp.body());
                         if (bodyNode.isArray()) {
-                            int count = 0;
+                            int idx = 0;
                             for (JsonNode n : bodyNode) {
-                                if (count++ >= safeLimit) break;
-                                rows.add(objectMapper.convertValue(n, LinkedHashMap.class));
+                                if (idx++ < safeOffset) continue;
+                                if (rows.size() >= safeLimit) break;
+                                rows.add(projectRestNode(n, allowedRestCols, maskedRestCols));
                             }
                         } else if (bodyNode.isObject()) {
-                            rows.add(objectMapper.convertValue(bodyNode, LinkedHashMap.class));
+                            if (safeOffset == 0) {
+                                rows.add(projectRestNode(bodyNode, allowedRestCols, maskedRestCols));
+                            }
+                        } else if (!bodyNode.isMissingNode() && !bodyNode.isNull()) {
+                            if (safeOffset == 0) {
+                                rows.add(Map.of("value", bodyNode.asText()));
+                            }
                         }
                     } else {
                         return Response.status(501)
@@ -402,11 +443,13 @@ public class ApiFactoryResource {
         }
         if (apiKeyHeader != null && !apiKeyHeader.isBlank()) {
             try {
-                String hash = Base64.getEncoder().encodeToString(
-                        MessageDigest.getInstance("SHA-256").digest(apiKeyHeader.trim().getBytes(StandardCharsets.UTF_8)));
+                byte[] digest = MessageDigest.getInstance("SHA-256")
+                        .digest(apiKeyHeader.trim().getBytes(StandardCharsets.UTF_8));
+                StringBuilder hex = new StringBuilder();
+                for (byte b : digest) hex.append(String.format("%02x", b));
                 try (PreparedStatement ps = ctrl.prepareStatement(
                         "SELECT id FROM nx_consumer_app WHERE api_key_hash = ? AND status = 'ACTIVE' LIMIT 1")) {
-                    ps.setString(1, hash);
+                    ps.setString(1, hex.toString());
                     try (ResultSet rs = ps.executeQuery()) {
                         return rs.next();
                     }
@@ -415,6 +458,25 @@ public class ApiFactoryResource {
             }
         }
         return false;
+    }
+
+    private Map<String, Object> projectRestNode(JsonNode node, Set<String> allowedCols, Set<String> maskedCols) {
+        if (!node.isObject()) {
+            return Map.of("value", node.asText());
+        }
+        Map<String, Object> raw = objectMapper.convertValue(node, LinkedHashMap.class);
+        Map<String, Object> out = new LinkedHashMap<>();
+        for (Map.Entry<String, Object> e : raw.entrySet()) {
+            String k = e.getKey();
+            if (!allowedCols.isEmpty() && !allowedCols.contains(k)) continue;
+            Object v = e.getValue();
+            if (maskedCols.contains(k.toLowerCase()) && v != null) {
+                out.put(k, maskValue(String.valueOf(v)));
+            } else {
+                out.put(k, v);
+            }
+        }
+        return out;
     }
 
     private String maskValue(String v) {

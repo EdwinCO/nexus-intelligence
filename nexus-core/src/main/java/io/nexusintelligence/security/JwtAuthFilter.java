@@ -55,8 +55,9 @@ public class JwtAuthFilter implements ContainerRequestFilter {
         String role = claims.getOrDefault("role", "");
         String email = claims.getOrDefault("email", "unknown");
 
-        // Replace any client-supplied X-Nexus-Actor with the verified JWT subject email
+        // Replace any client-supplied X-Nexus-Actor / X-Nexus-Role with verified JWT claims
         ctx.getHeaders().putSingle("X-Nexus-Actor", email);
+        ctx.getHeaders().putSingle("X-Nexus-Role", role);
         ctx.setProperty("nexus.user.email", email);
         ctx.setProperty("nexus.user.role", role);
 
