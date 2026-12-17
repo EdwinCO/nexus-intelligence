@@ -71,8 +71,12 @@ public class DiscoveryResource {
 
                                 List<Map<String, Object>> cols = new ArrayList<>();
                                 boolean hasPii = false;
-                                try (ResultSet cr = meta.getColumns(null, tblSchema, tblName, "%")) {
+                                String esc = meta.getSearchStringEscape();
+                                String escapedSchema = escapeLike(tblSchema, esc);
+                                String escapedTable = escapeLike(tblName, esc);
+                                try (ResultSet cr = meta.getColumns(null, escapedSchema, escapedTable, "%")) {
                                     while (cr.next()) {
+                                        if (!tblName.equalsIgnoreCase(cr.getString("TABLE_NAME"))) continue;
                                         String colName = cr.getString("COLUMN_NAME");
                                         String colType = cr.getString("TYPE_NAME");
                                         boolean nullable = cr.getInt("NULLABLE") == DatabaseMetaData.columnNullable;
@@ -256,6 +260,14 @@ public class DiscoveryResource {
             return Response.serverError().entity(Map.of("error", e.getMessage())).build();
         }
         return Response.ok(Map.of("items", out, "total", out.size())).build();
+    }
+
+    private String escapeLike(String value, String escapeChar) {
+        if (value == null || escapeChar == null || escapeChar.isEmpty()) return value;
+        return value
+                .replace(escapeChar, escapeChar + escapeChar)
+                .replace("_", escapeChar + "_")
+                .replace("%", escapeChar + "%");
     }
 
     private String sha256(String input) throws Exception {
