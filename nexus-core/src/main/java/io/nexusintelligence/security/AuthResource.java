@@ -1,0 +1,54 @@
+package io.nexusintelligence.security;
+
+import jakarta.inject.Inject;
+import jakarta.ws.rs.*;
+import jakarta.ws.rs.core.MediaType;
+import jakarta.ws.rs.core.Response;
+import java.util.Map;
+
+@Path("/api/v1/auth")
+@Produces(MediaType.APPLICATION_JSON)
+@Consumes(MediaType.APPLICATION_JSON)
+public class AuthResource {
+
+    @Inject
+    AuthService authService;
+
+    @POST
+    @Path("/login")
+    public Response login(Map<String, String> body) {
+        String email = body.getOrDefault("email", "");
+        String password = body.getOrDefault("password", "");
+        Map<String, Object> session = authService.login(email, password);
+        if (session == null) {
+            return Response.status(Response.Status.UNAUTHORIZED)
+                    .entity(Map.of("error", "Credenciales invalidas o usuario inactivo")).build();
+        }
+        return Response.ok(session).build();
+    }
+
+    @GET
+    @Path("/users")
+    public Response listUsers() {
+        return Response.ok(Map.of("items", authService.listUsers())).build();
+    }
+
+    @POST
+    @Path("/users")
+    public Response createUser(Map<String, String> body,
+                               @HeaderParam("X-Nexus-Actor") @DefaultValue("admin@nexus.local") String actor) {
+        try {
+            Map<String, Object> user = authService.createUser(
+                    body.getOrDefault("orgId", "org-default"),
+                    body.get("email"),
+                    body.get("fullName"),
+                    body.getOrDefault("role", "ARCHITECT"),
+                    body.getOrDefault("password", "NexusUser2026!"),
+                    actor
+            );
+            return Response.status(Response.Status.CREATED).entity(user).build();
+        } catch (Exception e) {
+            return Response.status(Response.Status.BAD_REQUEST).entity(Map.of("error", e.getMessage())).build();
+        }
+    }
+}

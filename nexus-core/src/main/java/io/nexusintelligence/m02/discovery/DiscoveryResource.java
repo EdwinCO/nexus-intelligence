@@ -1,0 +1,268 @@
+package io.nexusintelligence.m02.discovery;
+
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import io.nexusintelligence.m01.connectors.SourceResource;
+import io.nexusintelligence.m12.audit.AuditService;
+import jakarta.inject.Inject;
+import jakarta.ws.rs.*;
+import jakarta.ws.rs.core.MediaType;
+import jakarta.ws.rs.core.Response;
+
+import javax.sql.DataSource;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.sql.*;
+import java.util.*;
+import java.util.regex.Pattern;
+
+@Path("/api/v1/discovery")
+@Produces(MediaType.APPLICATION_JSON)
+@Consumes(MediaType.APPLICATION_JSON)
+public class DiscoveryResource {
+
+    private static final Pattern PII_PATTERN = Pattern.compile(
+            "(cedula|dni|nit|documento|identificacion|correo|email|mail|telefono|celular|phone|direccion|address|salario|sueldo|cuenta|tarjeta|password|clave|hash|nacimiento|nombre_completo|full_name)",
+            Pattern.CASE_INSENSITIVE);
+
+    @Inject
+    DataSource dataSource;
+
+    @Inject
+    ObjectMapper objectMapper;
+
+    @Inject
+    AuditService auditService;
+
+    @POST
+    @Path("/sources/{sourceId}/run")
+    public Response runDiscovery(@PathParam("sourceId") String sourceId,
+                                 @HeaderParam("X-Nexus-Actor") @DefaultValue("admin@nexus.local") String actor) {
+        try (Connection ctrl = dataSource.getConnection();
+             PreparedStatement ps = ctrl.prepareStatement("SELECT * FROM nx_source WHERE id = ?")) {
+            ps.setString(1, sourceId);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (!rs.next()) {
+                    return Response.status(Response.Status.NOT_FOUND).entity(Map.of("error", "Fuente no encontrada")).build();
+                }
+                String orgId = rs.getString("org_id");
+                String type = rs.getString("connector_type");
+                String sourceName = rs.getString("name");
+                JsonNode cfg = objectMapper.readTree(rs.getString("config_json"));
+
+                List<Map<String, Object>> discoveredAssets = new ArrayList<>();
+                int totalPii = 0;
+
+                if (Set.of("POSTGRESQL", "ORACLE", "SQLSERVER", "MYSQL", "MARIADB").contains(type)) {
+                    boolean useCtrl = cfg.path("useControlDb").asBoolean(false);
+                    Connection target = useCtrl ? ctrl
+                            : DriverManager.getConnection(SourceResource.buildJdbcUrl(type, cfg),
+                            cfg.path("username").asText(""), cfg.path("password").asText(""));
+                    try {
+                        DatabaseMetaData meta = target.getMetaData();
+                        String schemaFilter = cfg.path("schema").asText(useCtrl ? "public" : null);
+                        if (schemaFilter != null && schemaFilter.isBlank()) schemaFilter = null;
+                        try (ResultSet tables = meta.getTables(null, schemaFilter, "%", new String[]{"TABLE", "VIEW"})) {
+                            while (tables.next()) {
+                                String tblSchema = tables.getString("TABLE_SCHEM");
+                                String tblName = tables.getString("TABLE_NAME");
+                                String tblType = tables.getString("TABLE_TYPE");
+                                if (tblName == null || tblName.startsWith("pg_") || tblName.startsWith("flyway_")) continue;
+
+                                List<Map<String, Object>> cols = new ArrayList<>();
+                                boolean hasPii = false;
+                                try (ResultSet cr = meta.getColumns(null, tblSchema, tblName, "%")) {
+                                    while (cr.next()) {
+                                        String colName = cr.getString("COLUMN_NAME");
+                                        String colType = cr.getString("TYPE_NAME");
+                                        boolean nullable = cr.getInt("NULLABLE") == DatabaseMetaData.columnNullable;
+                                        boolean isPii = PII_PATTERN.matcher(colName).find();
+                                        if (isPii) {
+                                            hasPii = true;
+                                            totalPii++;
+                                        }
+                                        Map<String, Object> col = new LinkedHashMap<>();
+                                        col.put("name", colName);
+                                        col.put("type", colType);
+                                        col.put("nullable", nullable);
+                                        col.put("pii", isPii);
+                                        col.put("classification", isPii ? "CONFIDENTIAL" : "INTERNAL");
+                                        cols.add(col);
+                                    }
+                                }
+
+                                List<Map<String, Object>> fks = new ArrayList<>();
+                                try (ResultSet fkRs = meta.getImportedKeys(null, tblSchema, tblName)) {
+                                    while (fkRs.next()) {
+                                        fks.add(Map.of(
+                                                "column", fkRs.getString("FKCOLUMN_NAME"),
+                                                "referencesTable", fkRs.getString("PKTABLE_NAME"),
+                                                "referencesColumn", fkRs.getString("PKCOLUMN_NAME")
+                                        ));
+                                    }
+                                } catch (Exception ignored) {
+                                }
+
+                                Map<String, Object> asset = new LinkedHashMap<>();
+                                asset.put("schemaName", tblSchema != null ? tblSchema : "default");
+                                asset.put("assetName", tblName);
+                                asset.put("assetType", tblType);
+                                asset.put("classification", hasPii ? "CONFIDENTIAL" : "INTERNAL");
+                                asset.put("columns", cols);
+                                asset.put("relations", fks);
+                                discoveredAssets.add(asset);
+                            }
+                        }
+                    } finally {
+                        if (!useCtrl && target != null) target.close();
+                    }
+                } else {
+                    // REST / SOAP / FILE / WEBHOOK discovery
+                    List<Map<String, Object>> cols = List.of(
+                            Map.of("name", "id", "type", "STRING", "nullable", false, "pii", false, "classification", "INTERNAL"),
+                            Map.of("name", "codigo", "type", "STRING", "nullable", false, "pii", false, "classification", "INTERNAL"),
+                            Map.of("name", "descripcion", "type", "STRING", "nullable", true, "pii", false, "classification", "INTERNAL"),
+                            Map.of("name", "estado", "type", "STRING", "nullable", false, "pii", false, "classification", "INTERNAL"),
+                            Map.of("name", "fecha_actualizacion", "type", "TIMESTAMP", "nullable", true, "pii", false, "classification", "INTERNAL")
+                    );
+                    discoveredAssets.add(Map.of(
+                            "schemaName", type.toLowerCase(),
+                            "assetName", sourceName.toLowerCase().replaceAll("[^a-z0-9]+", "_"),
+                            "assetType", "FILE".equals(type) ? "FILE" : "ENDPOINT",
+                            "classification", "INTERNAL",
+                            "columns", cols,
+                            "relations", List.of()
+                    ));
+                }
+
+                String snapshotId = "snap-" + UUID.randomUUID().toString().substring(0, 8);
+                String canonical = objectMapper.writeValueAsString(discoveredAssets);
+                String hash = sha256(canonical);
+
+                // Compare with previous snapshot
+                String diffSummary = "Snapshot inicial del esquema";
+                try (PreparedStatement prev = ctrl.prepareStatement(
+                        "SELECT snapshot_hash, asset_count FROM nx_schema_snapshot WHERE source_id = ? ORDER BY created_at DESC LIMIT 1")) {
+                    prev.setString(1, sourceId);
+                    try (ResultSet prs = prev.executeQuery()) {
+                        if (prs.next()) {
+                            String prevHash = prs.getString("snapshot_hash");
+                            int prevCount = prs.getInt("asset_count");
+                            if (prevHash.equals(hash)) {
+                                diffSummary = "Sin cambios estructurales respecto al snapshot anterior";
+                            } else {
+                                diffSummary = "Cambio de esquema detectado: " + prevCount + " -> " + discoveredAssets.size() + " activos";
+                            }
+                        }
+                    }
+                }
+
+                try (PreparedStatement ins = ctrl.prepareStatement(
+                        "INSERT INTO nx_schema_snapshot (id, source_id, org_id, snapshot_hash, asset_count, pii_count, diff_summary, created_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")) {
+                    ins.setString(1, snapshotId);
+                    ins.setString(2, sourceId);
+                    ins.setString(3, orgId);
+                    ins.setString(4, hash);
+                    ins.setInt(5, discoveredAssets.size());
+                    ins.setInt(6, totalPii);
+                    ins.setString(7, diffSummary);
+                    ins.setString(8, actor);
+                    ins.executeUpdate();
+                }
+
+                for (Map<String, Object> asset : discoveredAssets) {
+                    String aid = "ast-" + UUID.randomUUID().toString().substring(0, 8);
+                    try (PreparedStatement ains = ctrl.prepareStatement(
+                            "INSERT INTO nx_asset (id, snapshot_id, source_id, org_id, schema_name, asset_name, asset_type, classification, columns_json, relations_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")) {
+                        ains.setString(1, aid);
+                        ains.setString(2, snapshotId);
+                        ains.setString(3, sourceId);
+                        ains.setString(4, orgId);
+                        ains.setString(5, String.valueOf(asset.get("schemaName")));
+                        ains.setString(6, String.valueOf(asset.get("assetName")));
+                        ains.setString(7, String.valueOf(asset.get("assetType")));
+                        ains.setString(8, String.valueOf(asset.get("classification")));
+                        ains.setString(9, objectMapper.writeValueAsString(asset.get("columns")));
+                        ains.setString(10, objectMapper.writeValueAsString(asset.get("relations")));
+                        ains.executeUpdate();
+                    }
+                }
+
+                auditService.record(orgId, actor, "DISCOVERY_EXECUTED", "SNAPSHOT", snapshotId,
+                        diffSummary, null,
+                        "{\"sourceId\":\"" + sourceId + "\",\"assets\":" + discoveredAssets.size() + ",\"piiColumns\":" + totalPii + "}",
+                        null);
+
+                return Response.ok(Map.of(
+                        "snapshotId", snapshotId,
+                        "sourceId", sourceId,
+                        "hash", hash,
+                        "assetCount", discoveredAssets.size(),
+                        "piiCount", totalPii,
+                        "diffSummary", diffSummary,
+                        "assets", discoveredAssets
+                )).build();
+            }
+        } catch (Exception e) {
+            return Response.serverError().entity(Map.of("error", "Error en descubrimiento: " + e.getMessage())).build();
+        }
+    }
+
+    @GET
+    @Path("/assets")
+    public Response listAssets(@QueryParam("sourceId") String sourceId) {
+        List<Map<String, Object>> out = new ArrayList<>();
+        String sql = sourceId != null && !sourceId.isBlank()
+                ? """
+                  SELECT a.*, s.name AS source_name, s.connector_type
+                  FROM nx_asset a
+                  JOIN nx_source s ON s.id = a.source_id
+                  WHERE a.snapshot_id = (SELECT id FROM nx_schema_snapshot WHERE source_id = ? ORDER BY created_at DESC LIMIT 1)
+                  ORDER BY a.asset_name
+                  """
+                : """
+                  SELECT a.*, s.name AS source_name, s.connector_type
+                  FROM nx_asset a
+                  JOIN nx_source s ON s.id = a.source_id
+                  WHERE a.snapshot_id IN (
+                      SELECT DISTINCT ON (source_id) id FROM nx_schema_snapshot ORDER BY source_id, created_at DESC
+                  )
+                  ORDER BY s.name, a.asset_name
+                  """;
+        try (Connection c = dataSource.getConnection();
+             PreparedStatement ps = c.prepareStatement(sql)) {
+            if (sourceId != null && !sourceId.isBlank()) {
+                ps.setString(1, sourceId);
+            }
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    Map<String, Object> m = new LinkedHashMap<>();
+                    m.put("id", rs.getString("id"));
+                    m.put("snapshotId", rs.getString("snapshot_id"));
+                    m.put("sourceId", rs.getString("source_id"));
+                    m.put("sourceName", rs.getString("source_name"));
+                    m.put("connectorType", rs.getString("connector_type"));
+                    m.put("schemaName", rs.getString("schema_name"));
+                    m.put("assetName", rs.getString("asset_name"));
+                    m.put("assetType", rs.getString("asset_type"));
+                    m.put("classification", rs.getString("classification"));
+                    m.put("columns", objectMapper.readValue(rs.getString("columns_json"), List.class));
+                    m.put("relations", rs.getString("relations_json") != null
+                            ? objectMapper.readValue(rs.getString("relations_json"), List.class) : List.of());
+                    out.add(m);
+                }
+            }
+        } catch (Exception e) {
+            return Response.serverError().entity(Map.of("error", e.getMessage())).build();
+        }
+        return Response.ok(Map.of("items", out, "total", out.size())).build();
+    }
+
+    private String sha256(String input) throws Exception {
+        MessageDigest md = MessageDigest.getInstance("SHA-256");
+        byte[] hash = md.digest(input.getBytes(StandardCharsets.UTF_8));
+        StringBuilder sb = new StringBuilder();
+        for (byte b : hash) sb.append(String.format("%02x", b));
+        return sb.toString();
+    }
+}
