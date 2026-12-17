@@ -253,6 +253,8 @@ export default function App() {
       await refreshAll();
       alert(`Snapshot ${r.snapshotId}: ${r.assetCount} activos descubiertos, ${r.piiCount} columnas PII detectadas. ${r.diffSummary}`);
       setTab('discovery');
+    } catch (e: any) {
+      alert(`Error en Smart Discovery M02: ${e.message}`);
     } finally {
       setBusy(null);
     }
