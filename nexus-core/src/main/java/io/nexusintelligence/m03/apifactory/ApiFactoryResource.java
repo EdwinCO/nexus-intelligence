@@ -101,17 +101,29 @@ public class ApiFactoryResource {
             Map<String, Object> descriptor = body.get("descriptor") instanceof Map<?, ?> m
                     ? objectMapper.convertValue(m, LinkedHashMap.class) : new LinkedHashMap<>();
 
-            // Enforce explicit projection with valid AST identifiers (prevents unintended SELECT * or un-executable JDBC APIs)
+            // Enforce explicit projection; validate SQL identifiers for JDBC sources and non-empty JSON keys for REST
             Object projObj = descriptor.get("projection");
             if (!(projObj instanceof List<?> projList) || projList.isEmpty()) {
                 return Response.status(Response.Status.BAD_REQUEST)
                         .entity(Map.of("error", "Debe seleccionar al menos una columna explicita en la proyeccion")).build();
             }
+            String sourceConnType = "POSTGRESQL";
+            try (Connection cCheck = dataSource.getConnection();
+                 PreparedStatement psCheck = cCheck.prepareStatement("SELECT connector_type FROM nx_source WHERE id = ?")) {
+                psCheck.setString(1, sourceId);
+                try (ResultSet rsCheck = psCheck.executeQuery()) {
+                    if (rsCheck.next()) sourceConnType = rsCheck.getString(1);
+                }
+            }
+            boolean isJdbcSource = Set.of("POSTGRESQL", "ORACLE", "SQLSERVER", "MYSQL", "MARIADB").contains(sourceConnType);
             for (Object colObj : projList) {
                 String col = String.valueOf(colObj);
-                if (!SAFE_IDENT.matcher(col).matches()) {
+                if (isJdbcSource && !SAFE_IDENT.matcher(col).matches()) {
                     return Response.status(Response.Status.BAD_REQUEST)
-                            .entity(Map.of("error", "Identificador de columna no permitido por AST: " + col)).build();
+                            .entity(Map.of("error", "Identificador de columna SQL no permitido por AST: " + col)).build();
+                } else if (!isJdbcSource && (col.isBlank() || col.length() > 128)) {
+                    return Response.status(Response.Status.BAD_REQUEST)
+                            .entity(Map.of("error", "Nombre de campo invalido en proyeccion: " + col)).build();
                 }
             }
 
@@ -386,12 +398,13 @@ public class ApiFactoryResource {
 
                         JsonNode bodyNode = objectMapper.readTree(hresp.body());
                         if (bodyNode.isArray()) {
-                            int idx = 0;
+                            int matched = 0;
                             for (JsonNode n : bodyNode) {
-                                if (idx++ < safeOffset) continue;
-                                if (rows.size() >= safeLimit) break;
                                 Map<String, Object> projected = projectRestNode(n, allowedRestCols, maskedRestCols);
-                                if (!projected.isEmpty()) rows.add(projected);
+                                if (projected.isEmpty()) continue;
+                                if (matched++ < safeOffset) continue;
+                                rows.add(projected);
+                                if (rows.size() >= safeLimit) break;
                             }
                         } else if (bodyNode.isObject()) {
                             if (safeOffset == 0) {
