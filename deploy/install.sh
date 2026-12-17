@@ -40,7 +40,7 @@ for i in $(seq 1 30); do
     HOST_IP="$(hostname -I | awk '{print $1}')"
     ENV_TLS_PORT=""
     if [ -f "${SCRIPT_DIR}/.env" ]; then
-      ENV_TLS_PORT="$(grep -E '^NEXUS_WEB_TLS_PORT=' "${SCRIPT_DIR}/.env" | tail -n1 | cut -d= -f2- | tr -d '"\r ')"
+      ENV_TLS_PORT="$( (grep -E '^NEXUS_WEB_TLS_PORT=' "${SCRIPT_DIR}/.env" || true) | tail -n1 | cut -d= -f2- | tr -d "\"'\r " )"
     fi
     TLS_PORT="${NEXUS_WEB_TLS_PORT:-${ENV_TLS_PORT:-443}}"
     PORT_SUFFIX=""

@@ -17,7 +17,7 @@ $EnvTlsPort = $null
 $EnvFile = Join-Path $ScriptDir ".env"
 if (Test-Path $EnvFile) {
     $line = Get-Content $EnvFile | Where-Object { $_ -match '^NEXUS_WEB_TLS_PORT=' } | Select-Object -Last 1
-    if ($line) { $EnvTlsPort = ($line -split '=', 2)[1].Trim().Trim('"') }
+    if ($line) { $EnvTlsPort = ($line -split '=', 2)[1].Trim().Trim('"', "'") }
 }
 $TlsPort = if ($env:NEXUS_WEB_TLS_PORT) { $env:NEXUS_WEB_TLS_PORT } elseif ($EnvTlsPort) { $EnvTlsPort } else { "443" }
 $PortSuffix = if ($TlsPort -eq "443") { "" } else { ":$TlsPort" }
