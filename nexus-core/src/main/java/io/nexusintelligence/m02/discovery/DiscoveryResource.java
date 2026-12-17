@@ -4,15 +4,22 @@ import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 import io.nexusintelligence.m01.connectors.SourceResource;
 import io.nexusintelligence.m12.audit.AuditService;
+import io.nexusintelligence.m12.audit.SystemConfigResource;
+import io.nexusintelligence.security.EgressGuard;
 import jakarta.inject.Inject;
 import jakarta.ws.rs.*;
 import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
 
 import javax.sql.DataSource;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.sql.*;
+import java.time.Duration;
 import java.util.*;
 import java.util.regex.Pattern;
 
@@ -33,6 +40,9 @@ public class DiscoveryResource {
 
     @Inject
     AuditService auditService;
+
+    @Inject
+    SystemConfigResource configResource;
 
     @POST
     @Path("/sources/{sourceId}/run")
@@ -121,19 +131,56 @@ public class DiscoveryResource {
                         if (!useCtrl && target != null) target.close();
                     }
                 } else {
-                    // REST / SOAP / FILE / WEBHOOK discovery
-                    List<Map<String, Object>> cols = List.of(
-                            Map.of("name", "id", "type", "STRING", "nullable", false, "pii", false, "classification", "INTERNAL"),
-                            Map.of("name", "codigo", "type", "STRING", "nullable", false, "pii", false, "classification", "INTERNAL"),
-                            Map.of("name", "descripcion", "type", "STRING", "nullable", true, "pii", false, "classification", "INTERNAL"),
-                            Map.of("name", "estado", "type", "STRING", "nullable", false, "pii", false, "classification", "INTERNAL"),
-                            Map.of("name", "fecha_actualizacion", "type", "TIMESTAMP", "nullable", true, "pii", false, "classification", "INTERNAL")
-                    );
+                    // REST / SOAP / FILE / WEBHOOK discovery (for REST, introspect actual JSON keys from baseUrl)
+                    List<Map<String, Object>> cols = new ArrayList<>();
+                    boolean hasPii = false;
+                    if ("REST".equals(type) && !cfg.path("baseUrl").asText("").isBlank()) {
+                        try {
+                            String allowedHosts = configResource.getValue("security.egress.allowed_hosts", "");
+                            URI safeUri = EgressGuard.validateOutboundUrl(cfg.path("baseUrl").asText(""), false, allowedHosts);
+                            HttpClient hc = HttpClient.newBuilder()
+                                    .version(HttpClient.Version.HTTP_1_1)
+                                    .followRedirects(HttpClient.Redirect.NEVER)
+                                    .connectTimeout(Duration.ofSeconds(5)).build();
+                            HttpRequest hreq = HttpRequest.newBuilder(safeUri).timeout(Duration.ofSeconds(8)).GET().build();
+                            HttpResponse<String> hresp = hc.send(hreq, HttpResponse.BodyHandlers.ofString());
+                            if (hresp.statusCode() < 400) {
+                                JsonNode root = objectMapper.readTree(hresp.body());
+                                JsonNode sample = root.isArray() && root.size() > 0 ? root.get(0) : root;
+                                if (sample != null && sample.isObject()) {
+                                    for (Map.Entry<String, JsonNode> entry : sample.properties()) {
+                                        String colName = entry.getKey();
+                                        boolean isPii = PII_PATTERN.matcher(colName).find();
+                                        if (isPii) {
+                                            hasPii = true;
+                                            totalPii++;
+                                        }
+                                        cols.add(Map.of(
+                                                "name", colName,
+                                                "type", entry.getValue().getNodeType().name(),
+                                                "nullable", true,
+                                                "pii", isPii,
+                                                "classification", isPii ? "CONFIDENTIAL" : "INTERNAL"
+                                        ));
+                                    }
+                                } else if (sample != null && !sample.isMissingNode() && !sample.isNull()) {
+                                    cols.add(Map.of("name", "value", "type", sample.getNodeType().name(), "nullable", true, "pii", false, "classification", "INTERNAL"));
+                                }
+                            }
+                        } catch (Exception ignored) {
+                        }
+                    }
+                    if (cols.isEmpty()) {
+                        cols = List.of(
+                                Map.of("name", "id", "type", "STRING", "nullable", false, "pii", false, "classification", "INTERNAL"),
+                                Map.of("name", "value", "type", "STRING", "nullable", true, "pii", false, "classification", "INTERNAL")
+                        );
+                    }
                     discoveredAssets.add(Map.of(
                             "schemaName", type.toLowerCase(),
                             "assetName", sourceName.toLowerCase().replaceAll("[^a-z0-9]+", "_"),
                             "assetType", "FILE".equals(type) ? "FILE" : "ENDPOINT",
-                            "classification", "INTERNAL",
+                            "classification", hasPii ? "CONFIDENTIAL" : "INTERNAL",
                             "columns", cols,
                             "relations", List.of()
                     ));

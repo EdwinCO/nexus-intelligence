@@ -390,15 +390,18 @@ public class ApiFactoryResource {
                             for (JsonNode n : bodyNode) {
                                 if (idx++ < safeOffset) continue;
                                 if (rows.size() >= safeLimit) break;
-                                rows.add(projectRestNode(n, allowedRestCols, maskedRestCols));
+                                Map<String, Object> projected = projectRestNode(n, allowedRestCols, maskedRestCols);
+                                if (!projected.isEmpty()) rows.add(projected);
                             }
                         } else if (bodyNode.isObject()) {
                             if (safeOffset == 0) {
-                                rows.add(projectRestNode(bodyNode, allowedRestCols, maskedRestCols));
+                                Map<String, Object> projected = projectRestNode(bodyNode, allowedRestCols, maskedRestCols);
+                                if (!projected.isEmpty()) rows.add(projected);
                             }
                         } else if (!bodyNode.isMissingNode() && !bodyNode.isNull()) {
                             if (safeOffset == 0) {
-                                rows.add(Map.of("value", bodyNode.asText()));
+                                Map<String, Object> projected = projectRestNode(bodyNode, allowedRestCols, maskedRestCols);
+                                if (!projected.isEmpty()) rows.add(projected);
                             }
                         }
                     } else {
@@ -462,7 +465,12 @@ public class ApiFactoryResource {
 
     private Map<String, Object> projectRestNode(JsonNode node, Set<String> allowedCols, Set<String> maskedCols) {
         if (!node.isObject()) {
-            return Map.of("value", node.asText());
+            if (!allowedCols.contains("value")) {
+                return Map.of();
+            }
+            String text = node.asText();
+            Object val = maskedCols.contains("value") ? maskValue(text) : text;
+            return Map.of("value", val);
         }
         Map<String, Object> raw = objectMapper.convertValue(node, LinkedHashMap.class);
         Map<String, Object> out = new LinkedHashMap<>();
