@@ -38,12 +38,16 @@ echo "[4/4] Verificando salud de nexus-core..."
 for i in $(seq 1 30); do
   if curl -fsS http://localhost:8080/q/health >/dev/null 2>&1; then
     HOST_IP="$(hostname -I | awk '{print $1}')"
-    TLS_PORT="${NEXUS_WEB_TLS_PORT:-443}"
+    ENV_TLS_PORT=""
+    if [ -f "${SCRIPT_DIR}/.env" ]; then
+      ENV_TLS_PORT="$(grep -E '^NEXUS_WEB_TLS_PORT=' "${SCRIPT_DIR}/.env" | tail -n1 | cut -d= -f2- | tr -d '"\r ')"
+    fi
+    TLS_PORT="${NEXUS_WEB_TLS_PORT:-${ENV_TLS_PORT:-443}}"
     PORT_SUFFIX=""
     if [ "${TLS_PORT}" != "443" ]; then PORT_SUFFIX=":${TLS_PORT}"; fi
     echo "NEXUS INTELLIGENCE esta UP y listo!"
     echo "  Portal Web:  https://${HOST_IP}${PORT_SUFFIX}/"
-    echo "  Swagger UI:  https://${HOST_IP}${PORT_SUFFIX}/q/swagger-ui"
+    echo "  Swagger UI:  https://${HOST_IP}${PORT_SUFFIX}/swagger-ui"
     echo "  Acceso init: admin@nexus.local (consulte contrasena inicial: docker exec nexus-core cat /tmp/nexus-init-admin.pass)"
     exit 0
   fi
