@@ -62,7 +62,7 @@ function BrainIcon(props: any) {
 export default function App() {
   const [user, setUser] = useState<NexusUser | null>(() => getStoredUser());
   const [loginEmail, setLoginEmail] = useState('admin@nexus.local');
-  const [loginPass, setLoginPass] = useState('NexusAdmin2026!');
+  const [loginPass, setLoginPass] = useState('');
   const [loginErr, setLoginErr] = useState<string | null>(null);
 
   const [tab, setTab] = useState<TabId>(() =>
@@ -291,7 +291,7 @@ export default function App() {
             </button>
           </form>
           <div className="text-[11px] text-slate-500 bg-slate-50 rounded-lg p-3 border border-slate-200">
-            Acceso inicial administrador: <code>admin@nexus.local</code> / <code>NexusAdmin2026!</code>
+            En instalaciones nuevas, consulte la contrasena inicial generada en los logs de <code>nexus-core</code> o configure <code>NEXUS_INIT_ADMIN_PASSWORD</code>.
           </div>
         </div>
       </div>

@@ -1,5 +1,7 @@
 package io.nexusintelligence.security;
 
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 import io.nexusintelligence.m12.audit.AuditService;
 import io.quarkus.runtime.StartupEvent;
 import jakarta.enterprise.context.ApplicationScoped;
@@ -13,6 +15,7 @@ import javax.crypto.spec.PBEKeySpec;
 import javax.crypto.spec.SecretKeySpec;
 import javax.sql.DataSource;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
@@ -29,19 +32,67 @@ public class AuthService {
     @Inject
     AuditService auditService;
 
+    @Inject
+    ObjectMapper objectMapper;
+
     @ConfigProperty(name = "nexus.auth.jwt-secret")
     String jwtSecret;
+
+    @ConfigProperty(name = "nexus.auth.init-admin-password")
+    Optional<String> initAdminPassword;
 
     void seedAdmin(@Observes StartupEvent ev) {
         try (Connection c = dataSource.getConnection();
              PreparedStatement ps = c.prepareStatement("SELECT COUNT(*) FROM nx_user");
              ResultSet rs = ps.executeQuery()) {
             if (rs.next() && rs.getInt(1) == 0) {
-                createUser("org-default", "admin@nexus.local", "Administrador NEXUS", "ADMIN", "NexusAdmin2026!", "system");
-                createUser("org-default", "arquitecto@nexus.local", "Arquitecto Integracion", "ARCHITECT", "NexusArq2026!", "system");
-                createUser("org-default", "steward@nexus.local", "Data Steward", "STEWARD", "NexusSteward2026!", "system");
+                String adminPass = initAdminPassword.filter(s -> !s.isBlank())
+                        .orElseGet(this::generateRandomPassword);
+                createUser("org-default", "admin@nexus.local", "Administrador NEXUS", "ADMIN", adminPass, "system");
+                if (initAdminPassword.isEmpty() || initAdminPassword.get().isBlank()) {
+                    System.out.println("====================================================================");
+                    System.out.println("NEXUS INTELLIGENCE — Contrasena inicial generada para admin@nexus.local:");
+                    System.out.println("  " + adminPass);
+                    System.out.println("Cambiela o configure NEXUS_INIT_ADMIN_PASSWORD en el primer despliegue.");
+                    System.out.println("====================================================================");
+                }
             }
         } catch (Exception ignored) {
+        }
+    }
+
+    private String generateRandomPassword() {
+        byte[] bytes = new byte[18];
+        new SecureRandom().nextBytes(bytes);
+        return "Nx-" + Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
+    }
+
+    public Map<String, String> verifyJwt(String token) {
+        try {
+            String[] parts = token.split("\\.");
+            if (parts.length != 3) return null;
+            String signingInput = parts[0] + "." + parts[1];
+            Mac mac = Mac.getInstance("HmacSHA256");
+            mac.init(new SecretKeySpec(jwtSecret.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
+            byte[] expectedSig = mac.doFinal(signingInput.getBytes(StandardCharsets.UTF_8));
+            byte[] actualSig = Base64.getUrlDecoder().decode(parts[2]);
+            if (!MessageDigest.isEqual(expectedSig, actualSig)) {
+                return null;
+            }
+            String payloadJson = new String(Base64.getUrlDecoder().decode(parts[1]), StandardCharsets.UTF_8);
+            JsonNode claims = objectMapper.readTree(payloadJson);
+            long exp = claims.path("exp").asLong(0);
+            if (Instant.now().getEpochSecond() >= exp) {
+                return null;
+            }
+            Map<String, String> out = new HashMap<>();
+            out.put("sub", claims.path("sub").asText(""));
+            out.put("org", claims.path("org").asText("org-default"));
+            out.put("email", claims.path("email").asText(""));
+            out.put("role", claims.path("role").asText(""));
+            return out;
+        } catch (Exception e) {
+            return null;
         }
     }
 

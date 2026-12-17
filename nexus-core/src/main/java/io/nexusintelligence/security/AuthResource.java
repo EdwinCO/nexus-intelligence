@@ -37,13 +37,18 @@ public class AuthResource {
     @Path("/users")
     public Response createUser(Map<String, String> body,
                                @HeaderParam("X-Nexus-Actor") @DefaultValue("admin@nexus.local") String actor) {
+        String rawPass = body.get("password");
+        if (rawPass == null || rawPass.length() < 10) {
+            return Response.status(Response.Status.BAD_REQUEST)
+                    .entity(Map.of("error", "Debe indicar una contrasena de al menos 10 caracteres")).build();
+        }
         try {
             Map<String, Object> user = authService.createUser(
                     body.getOrDefault("orgId", "org-default"),
                     body.get("email"),
                     body.get("fullName"),
                     body.getOrDefault("role", "ARCHITECT"),
-                    body.getOrDefault("password", "NexusUser2026!"),
+                    rawPass,
                     actor
             );
             return Response.status(Response.Status.CREATED).entity(user).build();
