@@ -4,6 +4,8 @@ import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 import io.nexusintelligence.m00.licensing.LicensingService;
 import io.nexusintelligence.m12.audit.AuditService;
+import io.nexusintelligence.m12.audit.SystemConfigResource;
+import io.nexusintelligence.security.EgressGuard;
 import jakarta.inject.Inject;
 import jakarta.ws.rs.*;
 import jakarta.ws.rs.core.MediaType;
@@ -37,6 +39,9 @@ public class SourceResource {
 
     @Inject
     LicensingService licensingService;
+
+    @Inject
+    SystemConfigResource configResource;
 
     @GET
     public Response list(@QueryParam("orgId") @DefaultValue("org-default") String orgId) {
@@ -146,12 +151,17 @@ public class SourceResource {
                         if (url.isBlank()) {
                             detail = "Falta parametro baseUrl en la configuracion";
                         } else {
-                            HttpClient hc = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
-                            HttpRequest req = HttpRequest.newBuilder(URI.create(url))
+                            String allowedHosts = configResource.getValue("security.egress.allowed_hosts", "");
+                            URI safeUri = EgressGuard.validateOutboundUrl(url, false, allowedHosts);
+                            HttpClient hc = HttpClient.newBuilder()
+                                    .version(HttpClient.Version.HTTP_1_1)
+                                    .followRedirects(HttpClient.Redirect.NEVER)
+                                    .connectTimeout(Duration.ofSeconds(5)).build();
+                            HttpRequest req = HttpRequest.newBuilder(safeUri)
                                     .timeout(Duration.ofSeconds(5)).GET().build();
                             HttpResponse<Void> resp = hc.send(req, HttpResponse.BodyHandlers.discarding());
                             ok = resp.statusCode() < 500;
-                            detail = "HTTP " + resp.statusCode() + " desde " + url;
+                            detail = "HTTP " + resp.statusCode() + " desde " + safeUri.getHost();
                         }
                     } else if ("FILE".equals(type)) {
                         ok = true;

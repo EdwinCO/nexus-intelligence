@@ -4,6 +4,7 @@ import tools.jackson.databind.ObjectMapper;
 import io.nexusintelligence.m00.licensing.LicensingService;
 import io.nexusintelligence.m12.audit.AuditService;
 import io.nexusintelligence.m12.audit.SystemConfigResource;
+import io.nexusintelligence.security.EgressGuard;
 import jakarta.inject.Inject;
 import jakarta.ws.rs.*;
 import jakarta.ws.rs.core.MediaType;
@@ -165,6 +166,17 @@ public class AnalyticsResource {
     @Path("/expert/advise")
     public Response expertAdvise(Map<String, Object> body) {
         String configuredUrl = configResource.getValue("ai.engine.url", defaultAiUrl);
+        String allowedHosts = configResource.getValue("security.egress.allowed_hosts", "");
+        boolean anonymize = Boolean.parseBoolean(configResource.getValue("ai.anonymize_pii", "true"));
+
+        Map<String, Object> sanitizedBody = new LinkedHashMap<>(body != null ? body : Map.of());
+        if (anonymize && sanitizedBody.get("question") instanceof String q) {
+            String clean = q
+                    .replaceAll("[\\w.%+-]+@[\\w.-]+\\.[a-zA-Z]{2,}", "[EMAIL_ANON]")
+                    .replaceAll("\\b\\d{6,15}\\b", "[ID_ANON]");
+            sanitizedBody.put("question", clean);
+        }
+
         List<String> candidates = new ArrayList<>();
         if (configuredUrl != null && !configuredUrl.isBlank()) candidates.add(configuredUrl);
         if (defaultAiUrl != null && !defaultAiUrl.isBlank() && !candidates.contains(defaultAiUrl)) candidates.add(defaultAiUrl);
@@ -172,14 +184,16 @@ public class AnalyticsResource {
         Exception lastError = null;
         for (String aiUrl : candidates) {
             try {
+                URI safeBase = EgressGuard.validateOutboundUrl(aiUrl, true, allowedHosts);
                 HttpClient hc = HttpClient.newBuilder()
                         .version(HttpClient.Version.HTTP_1_1)
+                        .followRedirects(HttpClient.Redirect.NEVER)
                         .connectTimeout(Duration.ofSeconds(3))
                         .build();
-                HttpRequest req = HttpRequest.newBuilder(URI.create(aiUrl + "/api/v1/expert/advise"))
+                HttpRequest req = HttpRequest.newBuilder(URI.create(safeBase.toString().replaceAll("/+$", "") + "/api/v1/expert/advise"))
                         .timeout(Duration.ofSeconds(15))
                         .header("Content-Type", "application/json")
-                        .POST(HttpRequest.BodyPublishers.ofString(objectMapper.writeValueAsString(body)))
+                        .POST(HttpRequest.BodyPublishers.ofString(objectMapper.writeValueAsString(sanitizedBody)))
                         .build();
                 HttpResponse<String> resp = hc.send(req, HttpResponse.BodyHandlers.ofString());
                 return Response.status(resp.statusCode()).entity(resp.body()).type(MediaType.APPLICATION_JSON).build();
