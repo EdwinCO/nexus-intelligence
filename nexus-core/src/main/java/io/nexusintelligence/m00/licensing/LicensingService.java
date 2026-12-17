@@ -74,10 +74,24 @@ public class LicensingService {
                         "CREATE TABLE IF NOT EXISTS nx_internal_secret (secret_key VARCHAR(64) PRIMARY KEY, secret_value TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW())")) {
                     ddl.execute();
                 }
-                String generated = computeMachineFingerprint();
+                // Migrate any legacy fingerprint from nx_system_config before generating a new one
+                String candidate = null;
+                try (PreparedStatement leg = c.prepareStatement(
+                        "SELECT config_value FROM nx_system_config WHERE config_key = 'license.host_fingerprint'")) {
+                    try (ResultSet rs = leg.executeQuery()) {
+                        if (rs.next()) {
+                            String v = rs.getString(1);
+                            if (v != null && !v.isBlank()) candidate = v.trim();
+                        }
+                    }
+                } catch (Exception ignored) {
+                }
+                if (candidate == null) {
+                    candidate = computeMachineFingerprint();
+                }
                 try (PreparedStatement ins = c.prepareStatement(
                         "INSERT INTO nx_internal_secret (secret_key, secret_value) VALUES ('host_fingerprint', ?) ON CONFLICT (secret_key) DO NOTHING")) {
-                    ins.setString(1, generated);
+                    ins.setString(1, candidate);
                     ins.executeUpdate();
                 }
                 // Always read back the persisted value so concurrent first calls return the exact same fingerprint
