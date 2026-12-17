@@ -35,6 +35,11 @@ export async function apiFetch<T = any>(path: string, options: RequestInit = {})
   } catch {
     data = { raw: text };
   }
+  if (res.status === 401 && !path.includes('/api/v1/auth/login')) {
+    localStorage.removeItem('nexus_token');
+    localStorage.removeItem('nexus_user');
+    window.dispatchEvent(new Event('nexus:unauthorized'));
+  }
   if (!res.ok) {
     throw new Error(data.error || data.message || `Error HTTP ${res.status}`);
   }
