@@ -12,6 +12,7 @@ import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
 
 import javax.sql.DataSource;
+import java.io.InputStream;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -131,9 +132,10 @@ public class DiscoveryResource {
                         if (!useCtrl && target != null) target.close();
                     }
                 } else {
-                    // REST / SOAP / FILE / WEBHOOK discovery (for REST, introspect actual JSON keys from baseUrl)
+                    // REST / SOAP / FILE / WEBHOOK discovery (for REST, introspect actual JSON keys from baseUrl with 2 MB cap)
                     List<Map<String, Object>> cols = new ArrayList<>();
                     boolean hasPii = false;
+                    boolean emptyRestArray = false;
                     if ("REST".equals(type) && !cfg.path("baseUrl").asText("").isBlank()) {
                         try {
                             String allowedHosts = configResource.getValue("security.egress.allowed_hosts", "");
@@ -143,28 +145,58 @@ public class DiscoveryResource {
                                     .followRedirects(HttpClient.Redirect.NEVER)
                                     .connectTimeout(Duration.ofSeconds(5)).build();
                             HttpRequest hreq = HttpRequest.newBuilder(safeUri).timeout(Duration.ofSeconds(8)).GET().build();
-                            HttpResponse<String> hresp = hc.send(hreq, HttpResponse.BodyHandlers.ofString());
+                            HttpResponse<InputStream> hresp = hc.send(hreq, HttpResponse.BodyHandlers.ofInputStream());
                             if (hresp.statusCode() < 400) {
-                                JsonNode root = objectMapper.readTree(hresp.body());
-                                JsonNode sample = root.isArray() && root.size() > 0 ? root.get(0) : root;
-                                if (sample != null && sample.isObject()) {
-                                    for (Map.Entry<String, JsonNode> entry : sample.properties()) {
-                                        String colName = entry.getKey();
-                                        boolean isPii = PII_PATTERN.matcher(colName).find();
-                                        if (isPii) {
+                                final int maxBytes = 2 * 1024 * 1024;
+                                byte[] raw;
+                                try (InputStream in = hresp.body()) {
+                                    raw = in.readNBytes(maxBytes + 1);
+                                }
+                                if (raw.length <= maxBytes) {
+                                    JsonNode root = objectMapper.readTree(raw);
+                                    Map<String, Map<String, Object>> mergedCols = new LinkedHashMap<>();
+                                    if (root.isArray()) {
+                                        if (root.isEmpty()) {
+                                            emptyRestArray = true;
+                                        } else {
+                                            int limit = Math.min(root.size(), 20);
+                                            for (int i = 0; i < limit; i++) {
+                                                JsonNode el = root.get(i);
+                                                if (el.isObject()) {
+                                                    collectRestObjectColumns(el, mergedCols);
+                                                } else if (!el.isMissingNode() && !el.isNull()) {
+                                                    mergedCols.putIfAbsent("value", Map.of("name", "value", "type", el.getNodeType().name(), "nullable", true, "pii", false, "classification", "INTERNAL"));
+                                                }
+                                            }
+                                        }
+                                    } else if (root.isObject()) {
+                                        collectRestObjectColumns(root, mergedCols);
+                                    } else if (!root.isMissingNode() && !root.isNull()) {
+                                        mergedCols.put("value", Map.of("name", "value", "type", root.getNodeType().name(), "nullable", true, "pii", false, "classification", "INTERNAL"));
+                                    }
+                                    for (Map<String, Object> cInfo : mergedCols.values()) {
+                                        if (Boolean.TRUE.equals(cInfo.get("pii"))) {
                                             hasPii = true;
                                             totalPii++;
                                         }
-                                        cols.add(Map.of(
-                                                "name", colName,
-                                                "type", entry.getValue().getNodeType().name(),
-                                                "nullable", true,
-                                                "pii", isPii,
-                                                "classification", isPii ? "CONFIDENTIAL" : "INTERNAL"
-                                        ));
+                                        cols.add(cInfo);
                                     }
-                                } else if (sample != null && !sample.isMissingNode() && !sample.isNull()) {
-                                    cols.add(Map.of("name", "value", "type", sample.getNodeType().name(), "nullable", true, "pii", false, "classification", "INTERNAL"));
+                                }
+                            }
+                        } catch (Exception ignored) {
+                        }
+                    }
+                    String normalizedAsset = sourceName.toLowerCase().replaceAll("[^a-z0-9]+", "_");
+                    if (cols.isEmpty() && emptyRestArray) {
+                        // Preserve previously discovered columns if endpoint temporarily returns []
+                        try (PreparedStatement prevAsset = ctrl.prepareStatement(
+                                "SELECT columns_json, classification FROM nx_asset WHERE source_id = ? AND asset_name = ? LIMIT 1")) {
+                            prevAsset.setString(1, sourceId);
+                            prevAsset.setString(2, normalizedAsset);
+                            try (ResultSet prs = prevAsset.executeQuery()) {
+                                if (prs.next() && prs.getString("columns_json") != null) {
+                                    cols = objectMapper.readValue(prs.getString("columns_json"), List.class);
+                                    hasPii = "CONFIDENTIAL".equalsIgnoreCase(prs.getString("classification"));
                                 }
                             }
                         } catch (Exception ignored) {
@@ -178,7 +210,7 @@ public class DiscoveryResource {
                     }
                     discoveredAssets.add(Map.of(
                             "schemaName", type.toLowerCase(),
-                            "assetName", sourceName.toLowerCase().replaceAll("[^a-z0-9]+", "_"),
+                            "assetName", normalizedAsset,
                             "assetType", "FILE".equals(type) ? "FILE" : "ENDPOINT",
                             "classification", hasPii ? "CONFIDENTIAL" : "INTERNAL",
                             "columns", cols,
@@ -307,6 +339,42 @@ public class DiscoveryResource {
             return Response.serverError().entity(Map.of("error", e.getMessage())).build();
         }
         return Response.ok(Map.of("items", out, "total", out.size())).build();
+    }
+
+    private void collectRestObjectColumns(JsonNode obj, Map<String, Map<String, Object>> mergedCols) {
+        for (Map.Entry<String, JsonNode> entry : obj.properties()) {
+            String colName = entry.getKey();
+            boolean isPii = PII_PATTERN.matcher(colName).find() || containsNestedPii(entry.getValue(), 0);
+            Map<String, Object> existing = mergedCols.get(colName);
+            boolean prevPii = existing != null && Boolean.TRUE.equals(existing.get("pii"));
+            boolean finalPii = isPii || prevPii;
+            if (existing == null || (finalPii && !prevPii)) {
+                mergedCols.put(colName, Map.of(
+                        "name", colName,
+                        "type", entry.getValue().getNodeType().name(),
+                        "nullable", true,
+                        "pii", finalPii,
+                        "classification", finalPii ? "CONFIDENTIAL" : "INTERNAL"
+                ));
+            }
+        }
+    }
+
+    private boolean containsNestedPii(JsonNode node, int depth) {
+        if (node == null || depth > 5) return false;
+        if (node.isObject()) {
+            for (Map.Entry<String, JsonNode> entry : node.properties()) {
+                if (PII_PATTERN.matcher(entry.getKey()).find() || containsNestedPii(entry.getValue(), depth + 1)) {
+                    return true;
+                }
+            }
+        } else if (node.isArray()) {
+            int limit = Math.min(node.size(), 5);
+            for (int i = 0; i < limit; i++) {
+                if (containsNestedPii(node.get(i), depth + 1)) return true;
+            }
+        }
+        return false;
     }
 
     private String escapeLike(String value, String escapeChar) {
