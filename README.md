@@ -2,7 +2,7 @@
 
 Plataforma universal de interoperabilidad inteligente, sistema experto neuro-simbolico, automatizacion y gestion de informacion.
 
-**Autor y Responsable Tecnico:** Edwin Castillo Ortiz (`edwincaor@yahoo.es`)
+**Desarrollador:** Xentury Solutions (`info@xenturysolutions.com`)
 
 ## Estructura del Repositorio
 

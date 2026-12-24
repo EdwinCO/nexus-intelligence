@@ -1,5 +1,5 @@
 -- NEXUS INTELLIGENCE V3 — Control Plane Schema
--- Author: Edwin Castillo Ortiz
+-- Developer: Xentury Solutions <info@xenturysolutions.com>
 
 CREATE TABLE IF NOT EXISTS nx_organization (
     id              VARCHAR(64) PRIMARY KEY,

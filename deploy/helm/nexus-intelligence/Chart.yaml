@@ -4,3 +4,6 @@ description: NEXUS INTELLIGENCE V3 — Plataforma Universal de Interoperabilidad
 type: application
 version: 3.0.0
 appVersion: "3.0.0"
+maintainers:
+  - name: Xentury Solutions
+    email: info@xenturysolutions.com

@@ -2,6 +2,7 @@
   "name": "nexus-web",
   "private": true,
   "version": "3.0.0",
+  "author": "Xentury Solutions <info@xenturysolutions.com>",
   "type": "module",
   "scripts": {
     "dev": "vite",
