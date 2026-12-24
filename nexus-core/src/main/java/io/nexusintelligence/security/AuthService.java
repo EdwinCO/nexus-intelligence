@@ -188,6 +188,37 @@ public class AuthService {
         }
     }
 
+    public boolean changePassword(String email, String currentPassword, String newPassword) {
+        String normEmail = email.toLowerCase().trim();
+        try (Connection c = dataSource.getConnection();
+             PreparedStatement ps = c.prepareStatement("SELECT id, org_id, password_hash, active FROM nx_user WHERE email = ?")) {
+            ps.setString(1, normEmail);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (!rs.next() || !rs.getBoolean("active")) return false;
+                if (!verifyPassword(currentPassword, rs.getString("password_hash"))) return false;
+                String userId = rs.getString("id");
+                String orgId = rs.getString("org_id");
+                String newHash = hashPassword(newPassword);
+                try (PreparedStatement upd = c.prepareStatement("UPDATE nx_user SET password_hash = ? WHERE id = ?")) {
+                    upd.setString(1, newHash);
+                    upd.setString(2, userId);
+                    upd.executeUpdate();
+                }
+                if ("admin@nexus.local".equals(normEmail)) {
+                    try {
+                        java.nio.file.Files.deleteIfExists(java.nio.file.Path.of(initPasswordFile));
+                    } catch (Exception ignored) {
+                    }
+                }
+                auditService.record(orgId, normEmail, "PASSWORD_CHANGED", "USER", userId,
+                        "Cambio de contrasena desde consola web", null, null, null);
+                return true;
+            }
+        } catch (Exception e) {
+            throw new RuntimeException("Error cambiando contrasena: " + e.getMessage(), e);
+        }
+    }
+
     public List<Map<String, Object>> listUsers() {
         List<Map<String, Object>> out = new ArrayList<>();
         try (Connection c = dataSource.getConnection();

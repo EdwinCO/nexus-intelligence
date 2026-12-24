@@ -27,6 +27,28 @@ public class AuthResource {
         return Response.ok(session).build();
     }
 
+    @POST
+    @Path("/change-password")
+    public Response changePassword(Map<String, String> body,
+                                   @HeaderParam("X-Nexus-Actor") String actor) {
+        if (actor == null || actor.isBlank()) {
+            return Response.status(Response.Status.UNAUTHORIZED)
+                    .entity(Map.of("error", "Sesion no autenticada")).build();
+        }
+        String current = body != null ? body.getOrDefault("currentPassword", "") : "";
+        String next = body != null ? body.getOrDefault("newPassword", "") : "";
+        if (next.length() < 10) {
+            return Response.status(Response.Status.BAD_REQUEST)
+                    .entity(Map.of("error", "La nueva contrasena debe tener al menos 10 caracteres")).build();
+        }
+        boolean ok = authService.changePassword(actor, current, next);
+        if (!ok) {
+            return Response.status(Response.Status.UNAUTHORIZED)
+                    .entity(Map.of("error", "La contrasena actual es incorrecta")).build();
+        }
+        return Response.ok(Map.of("changed", true, "message", "Contrasena actualizada correctamente")).build();
+    }
+
     @GET
     @Path("/users")
     public Response listUsers() {

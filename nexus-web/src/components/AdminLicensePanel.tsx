@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { KeyRound, Save, ShieldCheck, Upload } from 'lucide-react';
+import { KeyRound, Lock, Plus, Save, ShieldCheck, Upload, UserPlus } from 'lucide-react';
 import { apiFetch } from '../api';
 
 export default function AdminLicensePanel({
@@ -15,6 +15,17 @@ export default function AdminLicensePanel({
   const [configs, setConfigs] = useState<any[]>([]);
   const [users, setUsers] = useState<any[]>([]);
   const [msg, setMsg] = useState<string | null>(null);
+  const [curPass, setCurPass] = useState('');
+  const [newPass, setNewPass] = useState('');
+  const [confirmPass, setConfirmPass] = useState('');
+  const [newCfgKey, setNewCfgKey] = useState('');
+  const [newCfgVal, setNewCfgVal] = useState('');
+  const [newCfgCat, setNewCfgCat] = useState('SECURITY');
+  const [newCfgDesc, setNewCfgDesc] = useState('');
+  const [uName, setUName] = useState('');
+  const [uEmail, setUEmail] = useState('');
+  const [uRole, setURole] = useState('ARCHITECT');
+  const [uPass, setUPass] = useState('');
 
   const loadAll = async () => {
     const [cfg, usr] = await Promise.all([
@@ -70,6 +81,63 @@ export default function AdminLicensePanel({
     }
   };
 
+  const addConfig = async () => {
+    if (!newCfgKey.trim()) return;
+    await saveConfig({ key: newCfgKey.trim(), category: newCfgCat, description: newCfgDesc.trim() || 'Parametro configurado por Super Admin' }, newCfgVal);
+    setNewCfgKey('');
+    setNewCfgVal('');
+    setNewCfgDesc('');
+  };
+
+  const changePassword = async () => {
+    if (newPass.length < 10) {
+      setMsg('Error: la nueva contrasena debe tener al menos 10 caracteres.');
+      return;
+    }
+    if (newPass !== confirmPass) {
+      setMsg('Error: la confirmacion de contrasena no coincide.');
+      return;
+    }
+    onBusy('Actualizando contrasena y registrando en auditoria...');
+    try {
+      await apiFetch('/api/v1/auth/change-password', {
+        method: 'POST',
+        body: JSON.stringify({ currentPassword: curPass, newPassword: newPass }),
+      });
+      setCurPass('');
+      setNewPass('');
+      setConfirmPass('');
+      setMsg('Contrasena actualizada correctamente y registrada en auditoria.');
+    } catch (e: any) {
+      setMsg(`Error cambiando contrasena: ${e.message}`);
+    } finally {
+      onBusy(null);
+    }
+  };
+
+  const createUser = async () => {
+    if (!uEmail.trim() || !uName.trim() || uPass.length < 10) {
+      setMsg('Error: indique nombre, correo y contrasena de al menos 10 caracteres.');
+      return;
+    }
+    onBusy(`Creando usuario ${uEmail}...`);
+    try {
+      await apiFetch('/api/v1/auth/users', {
+        method: 'POST',
+        body: JSON.stringify({ fullName: uName.trim(), email: uEmail.trim(), role: uRole, password: uPass }),
+      });
+      setUName('');
+      setUEmail('');
+      setUPass('');
+      setMsg(`Usuario ${uEmail} (${uRole}) creado y auditado.`);
+      await loadAll();
+    } catch (e: any) {
+      setMsg(`Error creando usuario: ${e.message}`);
+    } finally {
+      onBusy(null);
+    }
+  };
+
   return (
     <div className="space-y-6">
       {msg && <div className="px-4 py-2.5 text-xs rounded-xl bg-blue-50 border border-blue-200 text-blue-900">{msg}</div>}
@@ -116,9 +184,26 @@ export default function AdminLicensePanel({
       </div>
 
       {/* 100% Configurable Parameters */}
-      <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-xs">
-        <h3 className="text-sm font-bold text-slate-900 mb-1">Configuracion Integral en Tiempo de Ejecucion</h3>
-        <p className="text-xs text-slate-500 mb-4">Todos los parametros de gobierno, IA, limites, correo y seguridad se administran aqui sin reiniciar ni tocar archivos .env.</p>
+      <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-xs space-y-4">
+        <div>
+          <h3 className="text-sm font-bold text-slate-900 mb-1">Configuracion Integral en Tiempo de Ejecucion</h3>
+          <p className="text-xs text-slate-500">Todos los parametros de gobierno, IA, limites, correo y seguridad se administran aqui sin reiniciar ni tocar archivos .env.</p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2 p-3 bg-blue-50/60 rounded-lg border border-blue-200 text-xs">
+          <input value={newCfgKey} onChange={(e) => setNewCfgKey(e.target.value)} placeholder="clave.parametro" className="border border-slate-300 bg-white rounded-lg px-2.5 py-1.5 w-44 font-mono" />
+          <input value={newCfgVal} onChange={(e) => setNewCfgVal(e.target.value)} placeholder="Valor" className="border border-slate-300 bg-white rounded-lg px-2.5 py-1.5 w-40" />
+          <select value={newCfgCat} onChange={(e) => setNewCfgCat(e.target.value)} className="border border-slate-300 bg-white rounded-lg px-2 py-1.5">
+            <option value="SECURITY">SECURITY</option>
+            <option value="GOVERNANCE">GOVERNANCE</option>
+            <option value="AI">AI</option>
+            <option value="GATEWAY">GATEWAY</option>
+            <option value="LICENSING">LICENSING</option>
+          </select>
+          <input value={newCfgDesc} onChange={(e) => setNewCfgDesc(e.target.value)} placeholder="Descripcion" className="border border-slate-300 bg-white rounded-lg px-2.5 py-1.5 flex-1 min-w-[160px]" />
+          <button onClick={addConfig} className="inline-flex items-center gap-1 px-3 py-1.5 bg-blue-600 text-white hover:bg-blue-700 rounded-lg font-semibold">
+            <Plus className="w-3.5 h-3.5" /> Agregar parametro
+          </button>
+        </div>
         <div className="space-y-2.5">
           {configs.map((c) => (
             <ConfigRow key={c.key} item={c} onSave={saveConfig} />
@@ -126,9 +211,39 @@ export default function AdminLicensePanel({
         </div>
       </div>
 
+      {/* Super Admin Password */}
+      <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-xs space-y-3">
+        <h3 className="text-sm font-bold text-slate-900 flex items-center gap-2">
+          <Lock className="w-4 h-4 text-slate-700" /> Seguridad de Cuenta (Cambio de Contrasena Super Admin)
+        </h3>
+        <div className="flex flex-wrap gap-2 text-xs">
+          <input type="password" value={curPass} onChange={(e) => setCurPass(e.target.value)} placeholder="Contrasena actual" className="border border-slate-300 rounded-lg px-3 py-1.5 w-48" />
+          <input type="password" value={newPass} onChange={(e) => setNewPass(e.target.value)} placeholder="Nueva (min. 10 caracteres)" className="border border-slate-300 rounded-lg px-3 py-1.5 w-52" />
+          <input type="password" value={confirmPass} onChange={(e) => setConfirmPass(e.target.value)} placeholder="Confirmar nueva" className="border border-slate-300 rounded-lg px-3 py-1.5 w-48" />
+          <button onClick={changePassword} className="px-3.5 py-1.5 bg-slate-900 text-white hover:bg-slate-800 rounded-lg font-semibold">
+            Actualizar contrasena
+          </button>
+        </div>
+      </div>
+
       {/* Users */}
-      <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-xs">
-        <h3 className="text-sm font-bold text-slate-900 mb-3">Usuarios y Roles ({users.length})</h3>
+      <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-xs space-y-3">
+        <h3 className="text-sm font-bold text-slate-900">Usuarios y Roles ({users.length})</h3>
+        <div className="flex flex-wrap gap-2 p-3 bg-slate-50 rounded-lg border border-slate-200 text-xs">
+          <input value={uName} onChange={(e) => setUName(e.target.value)} placeholder="Nombre completo" className="border border-slate-300 bg-white rounded-lg px-2.5 py-1.5 w-44" />
+          <input value={uEmail} onChange={(e) => setUEmail(e.target.value)} placeholder="correo@entidad.gov.co" className="border border-slate-300 bg-white rounded-lg px-2.5 py-1.5 w-48" />
+          <select value={uRole} onChange={(e) => setURole(e.target.value)} className="border border-slate-300 bg-white rounded-lg px-2 py-1.5">
+            <option value="ADMIN">ADMIN</option>
+            <option value="STEWARD">STEWARD</option>
+            <option value="ARCHITECT">ARCHITECT</option>
+            <option value="OPERATOR">OPERATOR</option>
+            <option value="AUDITOR">AUDITOR</option>
+          </select>
+          <input type="password" value={uPass} onChange={(e) => setUPass(e.target.value)} placeholder="Contrasena (min. 10)" className="border border-slate-300 bg-white rounded-lg px-2.5 py-1.5 w-44" />
+          <button onClick={createUser} className="inline-flex items-center gap-1 px-3 py-1.5 bg-blue-600 text-white hover:bg-blue-700 rounded-lg font-semibold">
+            <UserPlus className="w-3.5 h-3.5" /> Crear usuario
+          </button>
+        </div>
         <div className="overflow-x-auto">
           <table className="w-full text-left text-xs">
             <thead className="bg-slate-50 text-slate-600 border-b">
