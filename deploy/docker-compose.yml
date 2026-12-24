@@ -1,0 +1,77 @@
+services:
+  nexus-db:
+    image: pgvector/pgvector:1.0.0-pg18
+    container_name: nexus-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${NEXUS_DB_NAME:-nexus}
+      POSTGRES_USER: ${NEXUS_DB_USER:-nexus}
+      POSTGRES_PASSWORD: ${NEXUS_DB_PASSWORD:-nexus_secure_2026}
+    volumes:
+      - nexus_pgdata:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${NEXUS_DB_USER:-nexus} -d ${NEXUS_DB_NAME:-nexus}"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+
+  nexus-ai:
+    build:
+      context: ../nexus-ai
+      dockerfile: Dockerfile
+    container_name: nexus-ai
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${NEXUS_AI_PORT:-8090}:8090"
+    healthcheck:
+      test: ["CMD-SHELL", "python3 -c 'import urllib.request; urllib.request.urlopen(\"http://localhost:8090/health\")'"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  nexus-core:
+    build:
+      context: ../nexus-core
+      dockerfile: Dockerfile
+    container_name: nexus-core
+    restart: unless-stopped
+    depends_on:
+      nexus-db:
+        condition: service_healthy
+      nexus-ai:
+        condition: service_started
+    environment:
+      NEXUS_DB_URL: jdbc:postgresql://nexus-db:5432/${NEXUS_DB_NAME:-nexus}
+      NEXUS_DB_USER: ${NEXUS_DB_USER:-nexus}
+      NEXUS_DB_PASSWORD: ${NEXUS_DB_PASSWORD:-nexus_secure_2026}
+      NEXUS_AI_URL: http://nexus-ai:8090
+      NEXUS_LICENSE_PUBLIC_KEY: ${NEXUS_LICENSE_PUBLIC_KEY:-MCowBQYDK2VwAyEAymIYJrfvbS7u/G/bumIinjfvdflUtk4cXG9r9Yvn5ow=}
+      NEXUS_LICENSE_FILE: ${NEXUS_LICENSE_FILE:-/etc/nexus/license.nlic}
+      NEXUS_JWT_SECRET: ${NEXUS_JWT_SECRET:-}
+      NEXUS_INIT_ADMIN_PASSWORD: ${NEXUS_INIT_ADMIN_PASSWORD:-}
+    volumes:
+      - ./demo-license.nlic:/etc/nexus/license.nlic:ro
+    ports:
+      - "127.0.0.1:${NEXUS_CORE_PORT:-8080}:8080"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8080/q/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 15
+
+  nexus-web:
+    build:
+      context: ../nexus-web
+      dockerfile: Dockerfile
+    container_name: nexus-web
+    restart: unless-stopped
+    depends_on:
+      - nexus-core
+    environment:
+      NEXUS_WEB_TLS_PORT: ${NEXUS_WEB_TLS_PORT:-443}
+    ports:
+      - "${NEXUS_WEB_PORT:-80}:80"
+      - "${NEXUS_WEB_TLS_PORT:-443}:443"
+
+volumes:
+  nexus_pgdata:

@@ -1,0 +1,24 @@
+# Build & dependencies
+target/
+build/
+node_modules/
+dist/
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Secrets & private license keys (NUNCA subir llaves privadas)
+*.priv
+*.key
+nexus-license-cli/keys/
+.env
+.env.*
+!.env.example
+
+# IDE & OS
+.idea/
+.vscode/
+*.iml
+.DS_Store
+Thumbs.db
