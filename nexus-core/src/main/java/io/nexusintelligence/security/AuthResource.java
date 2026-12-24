@@ -41,12 +41,12 @@ public class AuthResource {
             return Response.status(Response.Status.BAD_REQUEST)
                     .entity(Map.of("error", "La nueva contrasena debe tener al menos 10 caracteres")).build();
         }
-        boolean ok = authService.changePassword(actor, current, next);
-        if (!ok) {
-            return Response.status(Response.Status.UNAUTHORIZED)
+        String newToken = authService.changePassword(actor, current, next);
+        if (newToken == null) {
+            return Response.status(Response.Status.BAD_REQUEST)
                     .entity(Map.of("error", "La contrasena actual es incorrecta")).build();
         }
-        return Response.ok(Map.of("changed", true, "message", "Contrasena actualizada correctamente")).build();
+        return Response.ok(Map.of("changed", true, "token", newToken, "message", "Contrasena actualizada correctamente")).build();
     }
 
     @GET

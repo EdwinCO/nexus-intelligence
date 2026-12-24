@@ -129,8 +129,14 @@ public class AuthService {
             if (Instant.now().getEpochSecond() >= exp) {
                 return null;
             }
+            String sub = claims.path("sub").asText("");
+            long iatMs = claims.path("iatMs").asLong(0);
+            long revokedBefore = getPasswordChangedAtMs(sub);
+            if (revokedBefore > 0 && iatMs < revokedBefore) {
+                return null;
+            }
             Map<String, String> out = new HashMap<>();
-            out.put("sub", claims.path("sub").asText(""));
+            out.put("sub", sub);
             out.put("org", claims.path("org").asText("org-default"));
             out.put("email", claims.path("email").asText(""));
             out.put("role", claims.path("role").asText(""));
@@ -188,22 +194,25 @@ public class AuthService {
         }
     }
 
-    public boolean changePassword(String email, String currentPassword, String newPassword) {
+    public String changePassword(String email, String currentPassword, String newPassword) {
         String normEmail = email.toLowerCase().trim();
         try (Connection c = dataSource.getConnection();
-             PreparedStatement ps = c.prepareStatement("SELECT id, org_id, password_hash, active FROM nx_user WHERE email = ?")) {
+             PreparedStatement ps = c.prepareStatement("SELECT id, org_id, role, password_hash, active FROM nx_user WHERE email = ?")) {
             ps.setString(1, normEmail);
             try (ResultSet rs = ps.executeQuery()) {
-                if (!rs.next() || !rs.getBoolean("active")) return false;
-                if (!verifyPassword(currentPassword, rs.getString("password_hash"))) return false;
+                if (!rs.next() || !rs.getBoolean("active")) return null;
+                if (!verifyPassword(currentPassword, rs.getString("password_hash"))) return null;
                 String userId = rs.getString("id");
                 String orgId = rs.getString("org_id");
+                String role = rs.getString("role");
                 String newHash = hashPassword(newPassword);
                 try (PreparedStatement upd = c.prepareStatement("UPDATE nx_user SET password_hash = ? WHERE id = ?")) {
                     upd.setString(1, newHash);
                     upd.setString(2, userId);
                     upd.executeUpdate();
                 }
+                long changedAtMs = System.currentTimeMillis();
+                recordPasswordChangedAtMs(c, userId, changedAtMs);
                 if ("admin@nexus.local".equals(normEmail)) {
                     try {
                         java.nio.file.Files.deleteIfExists(java.nio.file.Path.of(initPasswordFile));
@@ -211,12 +220,42 @@ public class AuthService {
                     }
                 }
                 auditService.record(orgId, normEmail, "PASSWORD_CHANGED", "USER", userId,
-                        "Cambio de contrasena desde consola web", null, null, null);
-                return true;
+                        "Cambio de contrasena desde consola web (sesiones previas revocadas)", null, null, null);
+                return issueJwt(userId, orgId, normEmail, role, changedAtMs + 1);
             }
         } catch (Exception e) {
             throw new RuntimeException("Error cambiando contrasena: " + e.getMessage(), e);
         }
+    }
+
+    private void recordPasswordChangedAtMs(Connection c, String userId, long changedAtMs) {
+        try {
+            try (PreparedStatement ddl = c.prepareStatement(
+                    "CREATE TABLE IF NOT EXISTS nx_internal_secret (secret_key VARCHAR(64) PRIMARY KEY, secret_value TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW())")) {
+                ddl.execute();
+            }
+            String key = "pwd_rev:" + userId;
+            try (PreparedStatement up = c.prepareStatement(
+                    "INSERT INTO nx_internal_secret (secret_key, secret_value) VALUES (?, ?) ON CONFLICT (secret_key) DO UPDATE SET secret_value = EXCLUDED.secret_value")) {
+                up.setString(1, key);
+                up.setString(2, String.valueOf(changedAtMs));
+                up.executeUpdate();
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private long getPasswordChangedAtMs(String userId) {
+        if (userId == null || userId.isBlank() || dataSource == null) return 0;
+        try (Connection c = dataSource.getConnection();
+             PreparedStatement ps = c.prepareStatement("SELECT secret_value FROM nx_internal_secret WHERE secret_key = ?")) {
+            ps.setString(1, "pwd_rev:" + userId);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (rs.next()) return Long.parseLong(rs.getString(1));
+            }
+        } catch (Exception ignored) {
+        }
+        return 0;
     }
 
     public List<Map<String, Object>> listUsers() {
@@ -267,10 +306,14 @@ public class AuthService {
     }
 
     private String issueJwt(String userId, String orgId, String email, String role) throws Exception {
+        return issueJwt(userId, orgId, email, role, System.currentTimeMillis());
+    }
+
+    private String issueJwt(String userId, String orgId, String email, String role, long iatMs) throws Exception {
         Base64.Encoder enc = Base64.getUrlEncoder().withoutPadding();
         String header = enc.encodeToString("{\"alg\":\"HS256\",\"typ\":\"JWT\"}".getBytes(StandardCharsets.UTF_8));
         long exp = Instant.now().plusSeconds(43200).getEpochSecond();
-        String payloadJson = "{\"sub\":\"" + userId + "\",\"org\":\"" + orgId + "\",\"email\":\"" + email + "\",\"role\":\"" + role + "\",\"exp\":" + exp + "}";
+        String payloadJson = "{\"sub\":\"" + userId + "\",\"org\":\"" + orgId + "\",\"email\":\"" + email + "\",\"role\":\"" + role + "\",\"iatMs\":" + iatMs + ",\"exp\":" + exp + "}";
         String payload = enc.encodeToString(payloadJson.getBytes(StandardCharsets.UTF_8));
         String signingInput = header + "." + payload;
         Mac mac = Mac.getInstance("HmacSHA256");
