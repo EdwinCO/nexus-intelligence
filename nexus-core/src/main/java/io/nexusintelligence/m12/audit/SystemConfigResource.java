@@ -54,6 +54,10 @@ public class SystemConfigResource {
     @Path("/{key}")
     public Response upsert(@PathParam("key") String key, Map<String, String> body,
                            @HeaderParam("X-Nexus-Actor") @DefaultValue("admin@nexus.local") String actor) {
+        if (key == null || key.isBlank() || key.length() > 80) {
+            return Response.status(Response.Status.BAD_REQUEST)
+                    .entity(Map.of("error", "La clave del parametro debe tener entre 1 y 80 caracteres")).build();
+        }
         String newValue = body.getOrDefault("value", "");
         String category = body.getOrDefault("category", "GENERAL");
         String description = body.getOrDefault("description", "");

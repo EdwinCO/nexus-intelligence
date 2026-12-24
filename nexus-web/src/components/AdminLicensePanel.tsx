@@ -65,7 +65,7 @@ export default function AdminLicensePanel({
     }
   };
 
-  const saveConfig = async (item: any, value: string) => {
+  const saveConfig = async (item: any, value: string): Promise<boolean> => {
     onBusy(`Guardando parametro ${item.key}...`);
     try {
       await apiFetch(`/api/v1/config/${encodeURIComponent(item.key)}`, {
@@ -74,19 +74,35 @@ export default function AdminLicensePanel({
       });
       setMsg(`Parametro "${item.key}" actualizado y registrado en auditoria.`);
       await loadAll();
+      return true;
     } catch (e: any) {
       setMsg(`Error: ${e.message}`);
+      return false;
     } finally {
       onBusy(null);
     }
   };
 
   const addConfig = async () => {
-    if (!newCfgKey.trim()) return;
-    await saveConfig({ key: newCfgKey.trim(), category: newCfgCat, description: newCfgDesc.trim() || 'Parametro configurado por Super Admin' }, newCfgVal);
-    setNewCfgKey('');
-    setNewCfgVal('');
-    setNewCfgDesc('');
+    const key = newCfgKey.trim();
+    if (!key) return;
+    if (key.length > 80) {
+      setMsg('Error: la clave del parametro no puede superar 80 caracteres.');
+      return;
+    }
+    if (configs.some((c) => c.key === key)) {
+      setMsg(`Error: el parametro "${key}" ya existe. Editelo en la lista inferior.`);
+      return;
+    }
+    const ok = await saveConfig(
+      { key, category: newCfgCat, description: newCfgDesc.trim() || 'Parametro configurado por Super Admin' },
+      newCfgVal,
+    );
+    if (ok) {
+      setNewCfgKey('');
+      setNewCfgVal('');
+      setNewCfgDesc('');
+    }
   };
 
   const changePassword = async () => {
@@ -100,14 +116,17 @@ export default function AdminLicensePanel({
     }
     onBusy('Actualizando contrasena y registrando en auditoria...');
     try {
-      await apiFetch('/api/v1/auth/change-password', {
+      const res = await apiFetch<{ token?: string }>('/api/v1/auth/change-password', {
         method: 'POST',
         body: JSON.stringify({ currentPassword: curPass, newPassword: newPass }),
       });
+      if (res?.token) {
+        localStorage.setItem('nexus_token', res.token);
+      }
       setCurPass('');
       setNewPass('');
       setConfirmPass('');
-      setMsg('Contrasena actualizada correctamente y registrada en auditoria.');
+      setMsg('Contrasena actualizada correctamente y sesiones previas revocadas.');
     } catch (e: any) {
       setMsg(`Error cambiando contrasena: ${e.message}`);
     } finally {
@@ -271,8 +290,11 @@ export default function AdminLicensePanel({
   );
 }
 
-function ConfigRow({ item, onSave }: { item: any; onSave: (item: any, val: string) => Promise<void> }) {
+function ConfigRow({ item, onSave }: { item: any; onSave: (item: any, val: string) => Promise<boolean> }) {
   const [val, setVal] = useState(item.value || '');
+  useEffect(() => {
+    setVal(item.value || '');
+  }, [item.value]);
   return (
     <div className="flex flex-wrap items-center gap-3 p-2.5 bg-slate-50 rounded-lg border border-slate-200 text-xs">
       <div className="min-w-[230px] flex-1">
