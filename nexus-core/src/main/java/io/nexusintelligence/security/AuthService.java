@@ -167,6 +167,7 @@ public class AuthService {
     }
 
     public Map<String, Object> login(String email, String password) {
+        long authStartedAtMs = System.currentTimeMillis();
         String sql = "SELECT id, org_id, email, full_name, role, password_hash, active FROM nx_user WHERE email = ?";
         try (Connection c = dataSource.getConnection();
              PreparedStatement ps = c.prepareStatement(sql)) {
@@ -182,7 +183,7 @@ public class AuthService {
                 String orgId = rs.getString("org_id");
                 String fullName = rs.getString("full_name");
                 String role = rs.getString("role");
-                String token = issueJwt(userId, orgId, email, role);
+                String token = issueJwt(userId, orgId, email, role, authStartedAtMs);
                 auditService.record(orgId, email, "USER_LOGIN", "USER", userId, "Inicio de sesion exitoso", null, null, null);
                 Map<String, Object> out = new LinkedHashMap<>();
                 out.put("token", token);
