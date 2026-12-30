@@ -271,12 +271,18 @@ export default function ApiFactoryWizard({
   };
 
   const testGateway = async (api: any) => {
+    if (api.httpMethod === 'POST' && api.environment !== 'DEV') {
+      setLiveResult({
+        error: `Prueba sintetica POST bloqueada en ambiente ${api.environment}. Las entregas en QA/PROD deben invocarse desde el consumidor autorizado con su X-Idempotency-Key real.`,
+      });
+      return;
+    }
     onBusy('Ejecutando invocacion en vivo sobre NEXUS Gateway...');
     try {
       if (api.httpMethod === 'POST') {
         const res = await apiFetch(api.gatewayUrl, {
           method: 'POST',
-          headers: { 'X-Idempotency-Key': `test-${Date.now()}` },
+          headers: { 'X-Idempotency-Key': `dev-test-${api.id}` },
           body: JSON.stringify({
             origen: 'INTERNA_PGN',
             ius: 'E-2026-PRUEBA',
@@ -689,10 +695,15 @@ export default function ApiFactoryWizard({
                         <ShieldCheck className="w-3 h-3" /> Aprobar
                       </button>
                     )}
-                    {a.status === 'PUBLISHED' && (
+                    {a.status === 'PUBLISHED' && (a.httpMethod !== 'POST' || a.environment === 'DEV') && (
                       <button onClick={() => testGateway(a)} className="inline-flex items-center gap-1 px-2 py-1 bg-blue-600 text-white rounded text-[11px] font-semibold">
                         <Play className="w-3 h-3" /> Probar en vivo
                       </button>
+                    )}
+                    {a.status === 'PUBLISHED' && a.httpMethod === 'POST' && a.environment !== 'DEV' && (
+                      <span className="text-[10px] text-slate-400" title="Las entregas POST en QA/PROD solo se invocan desde el consumidor autorizado">
+                        Solo consumidor
+                      </span>
                     )}
                   </td>
                 </tr>
