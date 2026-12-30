@@ -667,6 +667,7 @@ public class ApiFactoryResource {
                                            @HeaderParam("X-Idempotency-Key") String idempHeader,
                                            @HeaderParam("X-Nexus-Api-Key") String apiKeyHeader,
                                            @HeaderParam("X-Nexus-Origin") String originHeader,
+                                           @HeaderParam("X-Nexus-Environment") String envHeader,
                                            @HeaderParam("Authorization") String authHeader) {
         String correlationId = corrHeader != null && !corrHeader.isBlank() ? corrHeader : UUID.randomUUID().toString();
         if (!licensingService.isModuleEnabled("M10")) {
@@ -686,9 +687,13 @@ public class ApiFactoryResource {
                         .entity(Map.of("error", "Se requiere clave X-Nexus-Api-Key activa o token Bearer valido", "correlationId", correlationId)).build();
             }
 
-            try (PreparedStatement ps = ctrl.prepareStatement(
-                    "SELECT a.*, s.connector_type, s.config_json FROM nx_service_api a JOIN nx_source s ON s.id = a.source_id WHERE a.route_path = ? AND a.http_method = 'POST' ORDER BY CASE WHEN a.status = 'PUBLISHED' THEN 0 ELSE 1 END, a.created_at DESC LIMIT 1")) {
+            String targetEnv = envHeader != null && !envHeader.isBlank() ? envHeader.trim().toUpperCase(Locale.ROOT) : null;
+            String lookupSql = targetEnv != null
+                    ? "SELECT a.*, s.connector_type, s.config_json FROM nx_service_api a JOIN nx_source s ON s.id = a.source_id WHERE a.route_path = ? AND a.http_method = 'POST' AND a.environment = ? ORDER BY CASE WHEN a.status = 'PUBLISHED' THEN 0 ELSE 1 END, a.created_at DESC LIMIT 1"
+                    : "SELECT a.*, s.connector_type, s.config_json FROM nx_service_api a JOIN nx_source s ON s.id = a.source_id WHERE a.route_path = ? AND a.http_method = 'POST' ORDER BY CASE WHEN a.status = 'PUBLISHED' THEN 0 ELSE 1 END, a.created_at DESC LIMIT 1";
+            try (PreparedStatement ps = ctrl.prepareStatement(lookupSql)) {
                 ps.setString(1, route);
+                if (targetEnv != null) ps.setString(2, targetEnv);
                 try (ResultSet rs = ps.executeQuery()) {
                     if (!rs.next()) {
                         return Response.status(Response.Status.NOT_FOUND)
@@ -756,7 +761,8 @@ public class ApiFactoryResource {
                     }
 
                     String payloadJson = objectMapper.writeValueAsString(payload);
-                    String payloadSha256 = sha256Hex(payloadJson);
+                    String canonicalPayloadJson = objectMapper.writeValueAsString(canonicalizeJsonValue(payload));
+                    String payloadSha256 = sha256Hex(canonicalPayloadJson);
                     String entityRef = firstNonBlank(payload, "ius", "iuc", "expedienteId", "entityReference");
                     String instrRef = firstNonBlank(payload, "instrumentoId", "instrumentReference", "radicado");
                     String eventStage = delCfg.path("eventStage").asText("APOYO_TECNICO_ENTREGADO");
@@ -832,20 +838,9 @@ public class ApiFactoryResource {
                                     dupResp.put("message", "Entrega ya confirmada previamente; incorporacion duplicada evitada (RT-05)");
                                     return Response.ok(dupResp).header("X-Correlation-Id", correlationId).build();
                                 }
-                                if ("IN_PROGRESS".equals(existingStatus)) {
-                                    return Response.status(Response.Status.CONFLICT)
-                                            .header("X-Correlation-Id", correlationId)
-                                            .entity(Map.of(
-                                                    "error", "Ya existe una entrega en curso para esta clave X-Idempotency-Key; espere antes de reintentar (RT-05)",
-                                                    "code", "DELIVERY_IN_PROGRESS",
-                                                    "retryable", true,
-                                                    "receiptId", existingId,
-                                                    "correlationId", correlationId
-                                            )).build();
-                                }
-                                // Existing status is FAILED with matching payload: atomically claim retry
+                                // Reclaim FAILED or stale (>120s) IN_PROGRESS receipt atomically
                                 try (PreparedStatement retryPs = ctrl.prepareStatement(
-                                        "UPDATE nx_delivery_receipt SET status = 'IN_PROGRESS', attempt_count = attempt_count + 1, correlation_id = ?, updated_at = NOW() WHERE api_id = ? AND idempotency_key = ? AND status = 'FAILED' AND payload_sha256 = ?")) {
+                                        "UPDATE nx_delivery_receipt SET status = 'IN_PROGRESS', attempt_count = attempt_count + 1, correlation_id = ?, updated_at = NOW() WHERE api_id = ? AND idempotency_key = ? AND payload_sha256 = ? AND (status = 'FAILED' OR (status = 'IN_PROGRESS' AND updated_at < NOW() - INTERVAL '120 seconds'))")) {
                                     retryPs.setString(1, correlationId);
                                     retryPs.setString(2, apiId);
                                     retryPs.setString(3, idempKey);
@@ -853,7 +848,13 @@ public class ApiFactoryResource {
                                     if (retryPs.executeUpdate() == 0) {
                                         return Response.status(Response.Status.CONFLICT)
                                                 .header("X-Correlation-Id", correlationId)
-                                                .entity(Map.of("error", "Entrega en curso por otra solicitud concurrente", "code", "DELIVERY_IN_PROGRESS", "retryable", true, "correlationId", correlationId)).build();
+                                                .entity(Map.of(
+                                                        "error", "Ya existe una entrega en curso para esta clave X-Idempotency-Key; espere antes de reintentar (RT-05)",
+                                                        "code", "DELIVERY_IN_PROGRESS",
+                                                        "retryable", true,
+                                                        "receiptId", existingId,
+                                                        "correlationId", correlationId
+                                                )).build();
                                     }
                                 }
                                 receiptId = existingId;
@@ -1012,13 +1013,14 @@ public class ApiFactoryResource {
         String rejectCode = scopeRule.path("rejectCode").asText("SOLICITUD_EXCLUIDA_ALCANCE");
         String rejectMsg = scopeRule.path("rejectMessage").asText("Solicitud excluida del alcance autorizado de esta integracion (RT-02)");
 
-        // Optional authenticated consumer allowlist inside scopeRule
+        // Optional authenticated consumer allowlist inside scopeRule (matched strictly by unique consumer ID)
         if (scopeRule.path("allowedConsumers").isArray() && !scopeRule.path("allowedConsumers").isEmpty()) {
-            boolean allowedByIdentity = "JWT".equals(caller.type()) && "ADMIN".equalsIgnoreCase(caller.role());
+            boolean allowedByIdentity = "JWT".equals(caller.type())
+                    && ("ADMIN".equalsIgnoreCase(caller.role()) || "ARCHITECT".equalsIgnoreCase(caller.role()));
             if (!allowedByIdentity) {
                 for (JsonNode n : scopeRule.path("allowedConsumers")) {
                     String allowedId = n.asText("").trim();
-                    if (!allowedId.isEmpty() && (allowedId.equalsIgnoreCase(caller.callerId()) || allowedId.equalsIgnoreCase(caller.callerName()))) {
+                    if (!allowedId.isEmpty() && allowedId.equals(caller.callerId())) {
                         allowedByIdentity = true;
                         break;
                     }
@@ -1082,7 +1084,7 @@ public class ApiFactoryResource {
         if (allowedNode.isArray() && !allowedNode.isEmpty()) {
             for (JsonNode n : allowedNode) {
                 String a = n.asText("").trim();
-                if (!a.isEmpty() && (a.equalsIgnoreCase(caller.callerId()) || a.equalsIgnoreCase(caller.callerName()))) {
+                if (!a.isEmpty() && a.equals(caller.callerId())) {
                     return null;
                 }
             }
@@ -1243,12 +1245,33 @@ public class ApiFactoryResource {
                 case Types.BIGINT -> ps.setLong(idx, Long.parseLong(v));
                 case Types.NUMERIC, Types.DECIMAL -> ps.setBigDecimal(idx, new java.math.BigDecimal(v));
                 case Types.DOUBLE, Types.FLOAT, Types.REAL -> ps.setDouble(idx, Double.parseDouble(v));
-                case Types.BOOLEAN, Types.BIT -> ps.setBoolean(idx, Boolean.parseBoolean(v));
+                case Types.BOOLEAN, Types.BIT -> {
+                    String lv = v.toLowerCase(Locale.ROOT);
+                    if (Set.of("true", "1", "yes", "t", "si").contains(lv)) ps.setBoolean(idx, true);
+                    else if (Set.of("false", "0", "no", "f").contains(lv)) ps.setBoolean(idx, false);
+                    else ps.setString(idx, v);
+                }
                 default -> ps.setString(idx, v);
             }
         } catch (NumberFormatException ex) {
             ps.setString(idx, v);
         }
+    }
+
+    private Object canonicalizeJsonValue(Object value) {
+        if (value instanceof Map<?, ?> map) {
+            Map<String, Object> sorted = new TreeMap<>();
+            for (Map.Entry<?, ?> e : map.entrySet()) {
+                sorted.put(String.valueOf(e.getKey()), canonicalizeJsonValue(e.getValue()));
+            }
+            return sorted;
+        }
+        if (value instanceof List<?> list) {
+            List<Object> out = new ArrayList<>(list.size());
+            for (Object item : list) out.add(canonicalizeJsonValue(item));
+            return out;
+        }
+        return value;
     }
 
     private String sha256Hex(String input) throws Exception {

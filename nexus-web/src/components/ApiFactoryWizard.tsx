@@ -63,7 +63,7 @@ const SIM_SCOPE_RULE = JSON.stringify(
     param: 'origen',
     required: true,
     allowedValues: ['INTERNA_PGN'],
-    allowedConsumers: ['SIS-DNIE'],
+    allowedConsumers: ['cons-sis-dnie'],
     rejectCode: 'SOLICITUD_EXTERNA_EXCLUIDA',
     rejectMessage: 'Solo se permiten solicitudes internas de operadores disciplinarios de la PGN (RT-02)',
   },
@@ -75,7 +75,7 @@ const SIM_FLUJO3_DELIVERY_CFG = JSON.stringify(
   {
     mode: 'UNCONFIGURED',
     eventStage: 'APOYO_TECNICO_ENTREGADO',
-    allowedConsumers: ['SIS-DNIE'],
+    allowedConsumers: ['cons-sis-dnie'],
     schemaName: 'SIM',
     procedureName: 'SP_INCORPORAR_PRODUCTO_DNIE',
     paramOrder: ['ius', 'iuc', 'instrumentoId', 'nombreDocumento', 'documentoBase64', 'idempotencyKey'],
@@ -282,7 +282,10 @@ export default function ApiFactoryWizard({
       if (api.httpMethod === 'POST') {
         const res = await apiFetch(api.gatewayUrl, {
           method: 'POST',
-          headers: { 'X-Idempotency-Key': `dev-test-${api.id}` },
+          headers: {
+            'X-Idempotency-Key': `dev-test-${api.id}`,
+            'X-Nexus-Environment': 'DEV',
+          },
           body: JSON.stringify({
             origen: 'INTERNA_PGN',
             ius: 'E-2026-PRUEBA',
