@@ -1,0 +1,9 @@
+apiVersion: v2
+name: nexus-intelligence
+description: NEXUS INTELLIGENCE V3 — Plataforma Universal de Interoperabilidad Inteligente (Perfil Enterprise)
+type: application
+version: 3.0.0
+appVersion: "3.0.0"
+maintainers:
+  - name: Xentury Solutions
+    email: info@xenturysolutions.com

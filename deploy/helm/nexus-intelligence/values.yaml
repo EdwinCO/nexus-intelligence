@@ -1,0 +1,38 @@
+global:
+  environment: PROD
+  imageRegistry: ""
+
+nexusCore:
+  replicas: 2
+  image: nexus-intelligence/nexus-core:3.0.0
+  port: 8080
+  licensePublicKey: ""
+
+nexusAi:
+  replicas: 2
+  image: nexus-intelligence/nexus-ai:3.0.0
+  port: 8090
+
+nexusWeb:
+  replicas: 2
+  image: nexus-intelligence/nexus-web:3.0.0
+  port: 80
+
+postgresql:
+  image: pgvector/pgvector:1.0.0-pg18
+  storageSize: 100Gi
+
+enterpriseAddons:
+  kafkaDebezium:
+    enabled: false
+    kafkaVersion: "4.4.0"
+    debeziumVersion: "3.8.0.Final"
+  apisix:
+    enabled: false
+    version: "3.21.0"
+  keycloak:
+    enabled: false
+    version: "26.8.3"
+  openbao:
+    enabled: false
+    version: "2.7.3"
