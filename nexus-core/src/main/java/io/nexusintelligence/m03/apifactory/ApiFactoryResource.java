@@ -1271,14 +1271,14 @@ public class ApiFactoryResource {
 
     private GatewayCaller resolveGatewayCaller(Connection ctrl, String apiKeyHeader, String authHeader) {
         if (authHeader != null && authHeader.startsWith("Bearer ")) {
-            Map<String, Object> claims = authService.verifyJwt(authHeader.substring(7).trim());
+            Map<String, String> claims = authService.verifyJwt(authHeader.substring(7).trim());
             if (claims != null) {
                 return new GatewayCaller(
                         "JWT",
-                        String.valueOf(claims.getOrDefault("email", claims.getOrDefault("sub", "jwt"))),
-                        String.valueOf(claims.getOrDefault("email", "")),
-                        String.valueOf(claims.getOrDefault("orgId", "org-default")),
-                        String.valueOf(claims.getOrDefault("role", "VIEWER"))
+                        claims.getOrDefault("email", claims.getOrDefault("sub", "jwt")),
+                        claims.getOrDefault("email", ""),
+                        claims.getOrDefault("orgId", "org-default"),
+                        claims.getOrDefault("role", "VIEWER")
                 );
             }
         }
