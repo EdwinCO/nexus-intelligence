@@ -13,6 +13,7 @@ import java.util.regex.Pattern;
 public final class GatewaySqlCompiler {
 
     private static final Pattern START_READ_ONLY = Pattern.compile("^(?i)(SELECT|WITH)\\b.*");
+    private static final Pattern START_WITH = Pattern.compile("^(?i)WITH\\b.*");
     private static final Pattern FORBIDDEN_SQL = Pattern.compile(
             "(?i)\\b(INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE|CREATE|REPLACE|MERGE|GRANT|REVOKE|EXEC|EXECUTE|CALL|BEGIN|DECLARE|INTO|LOCK|COMMIT|ROLLBACK)\\b");
     private static final Pattern NAMED_PARAM = Pattern.compile("(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)");
@@ -27,6 +28,10 @@ public final class GatewaySqlCompiler {
     }
 
     public static List<String> validateReadOnlySql(String rawSql) {
+        return validateReadOnlySql(rawSql, null);
+    }
+
+    public static List<String> validateReadOnlySql(String rawSql, String connType) {
         if (rawSql == null || rawSql.isBlank()) {
             throw new IllegalArgumentException("La consulta SQL no puede estar vacia");
         }
@@ -38,8 +43,12 @@ public final class GatewaySqlCompiler {
         if (stripped.contains(";") || stripped.contains("--") || stripped.contains("/*") || stripped.contains("*/")) {
             throw new IllegalArgumentException("La consulta SQL no puede contener punto y coma ni comentarios SQL");
         }
-        if (!START_READ_ONLY.matcher(stripped.replace('\n', ' ').replace('\r', ' ')).matches()) {
+        String singleLine = stripped.replace('\n', ' ').replace('\r', ' ');
+        if (!START_READ_ONLY.matcher(singleLine).matches()) {
             throw new IllegalArgumentException("Solo se permiten consultas de lectura que inicien con SELECT o WITH");
+        }
+        if ("SQLSERVER".equalsIgnoreCase(connType) && START_WITH.matcher(singleLine).matches()) {
+            throw new IllegalArgumentException("En SQL Server use consultas SELECT directas o vistas; las CTE (WITH) no son compatibles con subconsultas paginadas");
         }
         Matcher bad = FORBIDDEN_SQL.matcher(stripped);
         if (bad.find()) {
@@ -57,7 +66,7 @@ public final class GatewaySqlCompiler {
     }
 
     public static CompiledQuery compileReadOnlyQuery(String rawSql, String connType) {
-        validateReadOnlySql(rawSql);
+        validateReadOnlySql(rawSql, connType);
         String trimmed = rawSql.trim();
 
         StringBuilder out = new StringBuilder(trimmed.length() + 64);

@@ -41,6 +41,8 @@ class GatewaySqlCompilerTest {
                 () -> GatewaySqlCompiler.validateReadOnlySql("SELECT * FROM t -- comment"));
         assertThrows(IllegalArgumentException.class,
                 () -> GatewaySqlCompiler.validateReadOnlySql("SELECT * INTO other_tbl FROM t"));
+        assertThrows(IllegalArgumentException.class,
+                () -> GatewaySqlCompiler.compileReadOnlyQuery("WITH cte AS (SELECT 1 AS a) SELECT * FROM cte", "SQLSERVER"));
     }
 
     @Test

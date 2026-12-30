@@ -139,7 +139,7 @@ public class ApiFactoryResource {
                     }
                     String querySql = descriptor.get("querySql") != null ? String.valueOf(descriptor.get("querySql")) : "";
                     try {
-                        List<String> extractedParams = GatewaySqlCompiler.validateReadOnlySql(querySql);
+                        List<String> extractedParams = GatewaySqlCompiler.validateReadOnlySql(querySql, sourceConnType);
                         descriptor.put("queryMode", "SQL_QUERY");
                         descriptor.put("queryParams", extractedParams);
                     } catch (IllegalArgumentException ex) {
@@ -423,14 +423,15 @@ public class ApiFactoryResource {
                                 : DriverManager.getConnection(SourceResource.buildJdbcUrl(connType, srcCfg),
                                 srcCfg.path("username").asText(""), srcCfg.path("password").asText(""));
                         try (PreparedStatement qps = target.prepareStatement(compiled.sql())) {
+                            ParameterMetaData pmd = null;
+                            try {
+                                pmd = qps.getParameterMetaData();
+                            } catch (Exception ignored) {
+                            }
                             int idx = 1;
                             for (String pName : compiled.paramOrder()) {
                                 String val = uriInfo.getQueryParameters().getFirst(pName);
-                                if (val == null || val.isBlank()) {
-                                    qps.setNull(idx++, Types.VARCHAR);
-                                } else {
-                                    qps.setString(idx++, val.trim());
-                                }
+                                bindQueryParameter(qps, pmd, idx++, val);
                             }
                             if (compiled.offsetFirst()) {
                                 qps.setInt(idx++, safeOffset);
@@ -446,11 +447,12 @@ public class ApiFactoryResource {
                                     Map<String, Object> item = new LinkedHashMap<>();
                                     for (int i = 1; i <= cc; i++) {
                                         String cn = md.getColumnLabel(i);
+                                        String key = item.containsKey(cn) ? cn + "_" + i : cn;
                                         Object val = qrs.getObject(i);
                                         if (maskedCols.contains(cn.toLowerCase()) && val != null) {
-                                            item.put(cn, maskValue(val.toString()));
+                                            item.put(key, maskValue(val.toString()));
                                         } else {
-                                            item.put(cn, val);
+                                            item.put(key, val);
                                         }
                                     }
                                     rows.add(item);
@@ -1218,6 +1220,34 @@ public class ApiFactoryResource {
             ps.setString(15, respJson);
             if (confirmedAt == null) ps.setNull(16, Types.TIMESTAMP); else ps.setTimestamp(16, confirmedAt);
             ps.executeUpdate();
+        }
+    }
+
+    private void bindQueryParameter(PreparedStatement ps, ParameterMetaData pmd, int idx, String rawVal) throws SQLException {
+        int sqlType = Types.VARCHAR;
+        if (pmd != null) {
+            try {
+                int detected = pmd.getParameterType(idx);
+                if (detected != Types.OTHER) sqlType = detected;
+            } catch (Exception ignored) {
+            }
+        }
+        if (rawVal == null || rawVal.isBlank()) {
+            ps.setNull(idx, sqlType);
+            return;
+        }
+        String v = rawVal.trim();
+        try {
+            switch (sqlType) {
+                case Types.INTEGER, Types.SMALLINT, Types.TINYINT -> ps.setInt(idx, Integer.parseInt(v));
+                case Types.BIGINT -> ps.setLong(idx, Long.parseLong(v));
+                case Types.NUMERIC, Types.DECIMAL -> ps.setBigDecimal(idx, new java.math.BigDecimal(v));
+                case Types.DOUBLE, Types.FLOAT, Types.REAL -> ps.setDouble(idx, Double.parseDouble(v));
+                case Types.BOOLEAN, Types.BIT -> ps.setBoolean(idx, Boolean.parseBoolean(v));
+                default -> ps.setString(idx, v);
+            }
+        } catch (NumberFormatException ex) {
+            ps.setString(idx, v);
         }
     }
 
