@@ -106,16 +106,27 @@ public class ApiFactoryResource {
                     ? objectMapper.convertValue(m, LinkedHashMap.class) : new LinkedHashMap<>();
 
             String sourceConnType = null;
+            boolean sourceUsesControlDb = false;
             try (Connection cCheck = dataSource.getConnection();
-                 PreparedStatement psCheck = cCheck.prepareStatement("SELECT connector_type FROM nx_source WHERE id = ?")) {
+                 PreparedStatement psCheck = cCheck.prepareStatement("SELECT connector_type, config_json FROM nx_source WHERE id = ?")) {
                 psCheck.setString(1, sourceId);
                 try (ResultSet rsCheck = psCheck.executeQuery()) {
-                    if (rsCheck.next()) sourceConnType = rsCheck.getString(1);
+                    if (rsCheck.next()) {
+                        sourceConnType = rsCheck.getString(1);
+                        String cfgStr = rsCheck.getString(2);
+                        if (cfgStr != null && !cfgStr.isBlank()) {
+                            sourceUsesControlDb = objectMapper.readTree(cfgStr).path("useControlDb").asBoolean(false);
+                        }
+                    }
                 }
             }
             if (sourceConnType == null) {
                 return Response.status(Response.Status.NOT_FOUND)
                         .entity(Map.of("error", "Fuente de datos no encontrada: " + sourceId)).build();
+            }
+            if ("POST".equals(method) && sourceUsesControlDb) {
+                return Response.status(Response.Status.FORBIDDEN)
+                        .entity(Map.of("error", "No se permiten servicios POST de escritura sobre la base de datos interna de control de NEXUS")).build();
             }
             boolean isJdbcSource = Set.of("POSTGRESQL", "ORACLE", "SQLSERVER", "MYSQL", "MARIADB").contains(sourceConnType);
 
@@ -970,11 +981,12 @@ public class ApiFactoryResource {
         String qualified = schema.isEmpty() ? table : schema + "." + table;
         String placeholders = String.join(", ", Collections.nCopies(cols.size(), "?"));
         String sql = "INSERT INTO " + qualified + " (" + String.join(", ", cols) + ") VALUES (" + placeholders + ")";
-        boolean useCtrl = srcCfg.path("useControlDb").asBoolean(false);
-        Connection target = useCtrl ? ctrl
-                : DriverManager.getConnection(SourceResource.buildJdbcUrl(connType, srcCfg),
+        if (srcCfg.path("useControlDb").asBoolean(false)) {
+            throw new SecurityException("Prohibido ejecutar entregas JDBC_INSERT sobre la base de control de NEXUS");
+        }
+        try (Connection target = DriverManager.getConnection(SourceResource.buildJdbcUrl(connType, srcCfg),
                 srcCfg.path("username").asText(""), srcCfg.path("password").asText(""));
-        try (PreparedStatement ps = target.prepareStatement(sql)) {
+             PreparedStatement ps = target.prepareStatement(sql)) {
             for (int i = 0; i < vals.size(); i++) {
                 Object v = vals.get(i);
                 if (v == null) ps.setNull(i + 1, Types.VARCHAR);
@@ -982,8 +994,6 @@ public class ApiFactoryResource {
             }
             int inserted = ps.executeUpdate();
             return qualified + ":rows=" + inserted;
-        } finally {
-            if (!useCtrl && target != null) target.close();
         }
     }
 
@@ -999,11 +1009,12 @@ public class ApiFactoryResource {
         String qualified = schema.isEmpty() ? proc : schema + "." + proc;
         String placeholders = String.join(", ", Collections.nCopies(paramOrder.size(), "?"));
         String callSql = "{ call " + qualified + "(" + placeholders + ") }";
-        boolean useCtrl = srcCfg.path("useControlDb").asBoolean(false);
-        Connection target = useCtrl ? ctrl
-                : DriverManager.getConnection(SourceResource.buildJdbcUrl(connType, srcCfg),
+        if (srcCfg.path("useControlDb").asBoolean(false)) {
+            throw new SecurityException("Prohibido ejecutar entregas JDBC_PROCEDURE sobre la base de control de NEXUS");
+        }
+        try (Connection target = DriverManager.getConnection(SourceResource.buildJdbcUrl(connType, srcCfg),
                 srcCfg.path("username").asText(""), srcCfg.path("password").asText(""));
-        try (CallableStatement cs = target.prepareCall(callSql)) {
+             CallableStatement cs = target.prepareCall(callSql)) {
             for (int i = 0; i < paramOrder.size(); i++) {
                 Object v = payload.get(paramOrder.get(i));
                 if (v == null) cs.setNull(i + 1, Types.VARCHAR);
@@ -1011,8 +1022,6 @@ public class ApiFactoryResource {
             }
             cs.execute();
             return "PROC:" + qualified;
-        } finally {
-            if (!useCtrl && target != null) target.close();
         }
     }
 
