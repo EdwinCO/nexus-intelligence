@@ -61,8 +61,9 @@ const SIM_FLUJO1_CONTRACT = JSON.stringify(
 const SIM_SCOPE_RULE = JSON.stringify(
   {
     param: 'origen',
-    required: false,
+    required: true,
     allowedValues: ['INTERNA_PGN'],
+    allowedConsumers: ['SIS-DNIE'],
     rejectCode: 'SOLICITUD_EXTERNA_EXCLUIDA',
     rejectMessage: 'Solo se permiten solicitudes internas de operadores disciplinarios de la PGN (RT-02)',
   },
@@ -74,6 +75,7 @@ const SIM_FLUJO3_DELIVERY_CFG = JSON.stringify(
   {
     mode: 'UNCONFIGURED',
     eventStage: 'APOYO_TECNICO_ENTREGADO',
+    allowedConsumers: ['SIS-DNIE'],
     schemaName: 'SIM',
     procedureName: 'SP_INCORPORAR_PRODUCTO_DNIE',
     paramOrder: ['ius', 'iuc', 'instrumentoId', 'nombreDocumento', 'documentoBase64', 'idempotencyKey'],

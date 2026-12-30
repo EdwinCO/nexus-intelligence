@@ -331,7 +331,8 @@ public class ApiFactoryResource {
         long t0 = System.currentTimeMillis();
         try (Connection ctrl = dataSource.getConnection()) {
             // Authenticate consumer: require valid X-Nexus-Api-Key OR valid Bearer JWT session
-            if (!isGatewayAuthorized(ctrl, apiKeyHeader, authHeader)) {
+            GatewayCaller caller = resolveGatewayCaller(ctrl, apiKeyHeader, authHeader);
+            if (caller == null) {
                 return Response.status(Response.Status.UNAUTHORIZED)
                         .header("X-Correlation-Id", correlationId)
                         .entity(Map.of("error", "Se requiere clave X-Nexus-Api-Key activa o token Bearer valido", "correlationId", correlationId)).build();
@@ -360,8 +361,14 @@ public class ApiFactoryResource {
                     JsonNode srcCfg = objectMapper.readTree(rs.getString("config_json"));
                     JsonNode desc = objectMapper.readTree(rs.getString("descriptor_json"));
 
+                    if (caller.orgId() != null && !caller.orgId().isBlank() && !caller.orgId().equals(orgId)) {
+                        return Response.status(Response.Status.FORBIDDEN)
+                                .header("X-Correlation-Id", correlationId)
+                                .entity(Map.of("error", "El consumidor no pertenece a la organizacion propietaria del servicio", "correlationId", correlationId)).build();
+                    }
+
                     // RT-02: Optional configurable scope validation (e.g., internal PGN requests only)
-                    Response scopeRejection = evaluateScopeRule(desc.path("scopeRule"), uriInfo, null, originHeader, correlationId, orgId, apiId);
+                    Response scopeRejection = evaluateScopeRule(desc.path("scopeRule"), caller, uriInfo, null, originHeader, correlationId, orgId, apiId);
                     if (scopeRejection != null) {
                         return scopeRejection;
                     }
@@ -670,7 +677,8 @@ public class ApiFactoryResource {
         long t0 = System.currentTimeMillis();
         Map<String, Object> payload = body != null ? body : Map.of();
         try (Connection ctrl = dataSource.getConnection()) {
-            if (!isGatewayAuthorized(ctrl, apiKeyHeader, authHeader)) {
+            GatewayCaller caller = resolveGatewayCaller(ctrl, apiKeyHeader, authHeader);
+            if (caller == null) {
                 return Response.status(Response.Status.UNAUTHORIZED)
                         .header("X-Correlation-Id", correlationId)
                         .entity(Map.of("error", "Se requiere clave X-Nexus-Api-Key activa o token Bearer valido", "correlationId", correlationId)).build();
@@ -698,8 +706,20 @@ public class ApiFactoryResource {
                     JsonNode srcCfg = objectMapper.readTree(rs.getString("config_json"));
                     JsonNode desc = objectMapper.readTree(rs.getString("descriptor_json"));
 
+                    if (caller.orgId() != null && !caller.orgId().isBlank() && !caller.orgId().equals(orgId)) {
+                        return Response.status(Response.Status.FORBIDDEN)
+                                .header("X-Correlation-Id", correlationId)
+                                .entity(Map.of("error", "El consumidor no pertenece a la organizacion propietaria del servicio", "correlationId", correlationId)).build();
+                    }
+
+                    // Per-service write authorization on POST delivery routes
+                    Response deliveryAuthRejection = authorizeDeliveryCaller(desc.path("deliveryConfig"), caller, correlationId, orgId, apiId);
+                    if (deliveryAuthRejection != null) {
+                        return deliveryAuthRejection;
+                    }
+
                     // RT-02: Optional scope rule validation
-                    Response scopeRejection = evaluateScopeRule(desc.path("scopeRule"), uriInfo, payload, originHeader, correlationId, orgId, apiId);
+                    Response scopeRejection = evaluateScopeRule(desc.path("scopeRule"), caller, uriInfo, payload, originHeader, correlationId, orgId, apiId);
                     if (scopeRejection != null) {
                         return scopeRejection;
                     }
@@ -911,6 +931,7 @@ public class ApiFactoryResource {
     }
 
     private Response evaluateScopeRule(JsonNode scopeRule,
+                                       GatewayCaller caller,
                                        UriInfo uriInfo,
                                        Map<String, Object> body,
                                        String originHeader,
@@ -920,8 +941,33 @@ public class ApiFactoryResource {
         if (!scopeRule.isObject() || scopeRule.isEmpty()) {
             return null;
         }
+        String rejectCode = scopeRule.path("rejectCode").asText("SOLICITUD_EXCLUIDA_ALCANCE");
+        String rejectMsg = scopeRule.path("rejectMessage").asText("Solicitud excluida del alcance autorizado de esta integracion (RT-02)");
+
+        // Optional authenticated consumer allowlist inside scopeRule
+        if (scopeRule.path("allowedConsumers").isArray() && !scopeRule.path("allowedConsumers").isEmpty()) {
+            boolean allowedByIdentity = "JWT".equals(caller.type()) && "ADMIN".equalsIgnoreCase(caller.role());
+            if (!allowedByIdentity) {
+                for (JsonNode n : scopeRule.path("allowedConsumers")) {
+                    String allowedId = n.asText("").trim();
+                    if (!allowedId.isEmpty() && (allowedId.equalsIgnoreCase(caller.callerId()) || allowedId.equalsIgnoreCase(caller.callerName()))) {
+                        allowedByIdentity = true;
+                        break;
+                    }
+                }
+            }
+            if (!allowedByIdentity) {
+                auditService.record(orgId, caller.callerId(), "GATEWAY_SCOPE_EXCLUDED", "SERVICE_API", apiId,
+                        "Consumidor autenticado fuera de scopeRule.allowedConsumers", null,
+                        "{\"code\":\"" + rejectCode + "\",\"correlationId\":\"" + correlationId + "\"}", null);
+                return Response.status(Response.Status.FORBIDDEN)
+                        .header("X-Correlation-Id", correlationId)
+                        .entity(Map.of("excluded", true, "code", rejectCode, "error", rejectMsg, "correlationId", correlationId)).build();
+            }
+        }
+
         String paramName = scopeRule.path("param").asText("origen").trim();
-        boolean required = scopeRule.path("required").asBoolean(false);
+        boolean required = scopeRule.path("required").asBoolean(true);
         String actual = originHeader != null && !originHeader.isBlank() ? originHeader.trim() : null;
         if (actual == null && uriInfo != null) {
             String qv = uriInfo.getQueryParameters().getFirst(paramName);
@@ -938,9 +984,7 @@ public class ApiFactoryResource {
         } else if (allowed.isEmpty() || allowed.contains(actual.toUpperCase())) {
             return null;
         }
-        String rejectCode = scopeRule.path("rejectCode").asText("SOLICITUD_EXCLUIDA_ALCANCE");
-        String rejectMsg = scopeRule.path("rejectMessage").asText("Solicitud excluida del alcance autorizado de esta integracion (RT-02)");
-        auditService.record(orgId, "gateway", "GATEWAY_SCOPE_EXCLUDED", "SERVICE_API", apiId,
+        auditService.record(orgId, caller.callerId(), "GATEWAY_SCOPE_EXCLUDED", "SERVICE_API", apiId,
                 rejectMsg + " [valor=" + actual + "]", null,
                 "{\"code\":\"" + rejectCode + "\",\"correlationId\":\"" + correlationId + "\"}", null);
         return Response.status(Response.Status.FORBIDDEN)
@@ -949,6 +993,39 @@ public class ApiFactoryResource {
                         "excluded", true,
                         "code", rejectCode,
                         "error", rejectMsg,
+                        "correlationId", correlationId
+                )).build();
+    }
+
+    private Response authorizeDeliveryCaller(JsonNode delCfg, GatewayCaller caller,
+                                             String correlationId, String orgId, String apiId) {
+        if ("JWT".equals(caller.type())) {
+            if ("ADMIN".equalsIgnoreCase(caller.role()) || "ARCHITECT".equalsIgnoreCase(caller.role())) {
+                return null;
+            }
+            auditService.record(orgId, caller.callerId(), "DELIVERY_FORBIDDEN", "SERVICE_API", apiId,
+                    "Rol JWT sin permiso para entregas POST: " + caller.role(), null,
+                    "{\"correlationId\":\"" + correlationId + "\"}", null);
+            return Response.status(Response.Status.FORBIDDEN)
+                    .header("X-Correlation-Id", correlationId)
+                    .entity(Map.of("error", "Se requiere rol ADMIN/ARCHITECT o consumidor autorizado en deliveryConfig.allowedConsumers", "correlationId", correlationId)).build();
+        }
+        JsonNode allowedNode = delCfg.path("allowedConsumers");
+        if (allowedNode.isArray() && !allowedNode.isEmpty()) {
+            for (JsonNode n : allowedNode) {
+                String a = n.asText("").trim();
+                if (!a.isEmpty() && (a.equalsIgnoreCase(caller.callerId()) || a.equalsIgnoreCase(caller.callerName()))) {
+                    return null;
+                }
+            }
+        }
+        auditService.record(orgId, caller.callerId(), "DELIVERY_FORBIDDEN", "SERVICE_API", apiId,
+                "Consumidor API_KEY no autorizado para entrega POST: " + caller.callerId(), null,
+                "{\"correlationId\":\"" + correlationId + "\"}", null);
+        return Response.status(Response.Status.FORBIDDEN)
+                .header("X-Correlation-Id", correlationId)
+                .entity(Map.of(
+                        "error", "Consumidor no autorizado para ejecutar entregas en este servicio (configure deliveryConfig.allowedConsumers)",
                         "correlationId", correlationId
                 )).build();
     }
@@ -1085,10 +1162,20 @@ public class ApiFactoryResource {
         return null;
     }
 
-    private boolean isGatewayAuthorized(Connection ctrl, String apiKeyHeader, String authHeader) {
+    private record GatewayCaller(String type, String callerId, String callerName, String orgId, String role) {
+    }
+
+    private GatewayCaller resolveGatewayCaller(Connection ctrl, String apiKeyHeader, String authHeader) {
         if (authHeader != null && authHeader.startsWith("Bearer ")) {
-            if (authService.verifyJwt(authHeader.substring(7).trim()) != null) {
-                return true;
+            Map<String, Object> claims = authService.verifyJwt(authHeader.substring(7).trim());
+            if (claims != null) {
+                return new GatewayCaller(
+                        "JWT",
+                        String.valueOf(claims.getOrDefault("email", claims.getOrDefault("sub", "jwt"))),
+                        String.valueOf(claims.getOrDefault("email", "")),
+                        String.valueOf(claims.getOrDefault("orgId", "org-default")),
+                        String.valueOf(claims.getOrDefault("role", "VIEWER"))
+                );
             }
         }
         if (apiKeyHeader != null && !apiKeyHeader.isBlank()) {
@@ -1098,16 +1185,18 @@ public class ApiFactoryResource {
                 StringBuilder hex = new StringBuilder();
                 for (byte b : digest) hex.append(String.format("%02x", b));
                 try (PreparedStatement ps = ctrl.prepareStatement(
-                        "SELECT id FROM nx_consumer_app WHERE api_key_hash = ? AND status = 'ACTIVE' LIMIT 1")) {
+                        "SELECT id, name, org_id FROM nx_consumer_app WHERE api_key_hash = ? AND status = 'ACTIVE' LIMIT 1")) {
                     ps.setString(1, hex.toString());
                     try (ResultSet rs = ps.executeQuery()) {
-                        return rs.next();
+                        if (rs.next()) {
+                            return new GatewayCaller("API_KEY", rs.getString("id"), rs.getString("name"), rs.getString("org_id"), "CONSUMER");
+                        }
                     }
                 }
             } catch (Exception ignored) {
             }
         }
-        return false;
+        return null;
     }
 
     private Map<String, Object> projectRestNode(JsonNode node, Set<String> allowedCols, Set<String> maskedCols) {
