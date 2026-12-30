@@ -738,24 +738,82 @@ public class ApiFactoryResource {
                                 )).build();
                     }
 
+                    JsonNode delCfg = desc.path("deliveryConfig");
+                    String delMode = delCfg.path("mode").asText("UNCONFIGURED").toUpperCase();
+                    if ("UNCONFIGURED".equals(delMode)) {
+                        auditService.record(orgId, caller.callerId(), "DELIVERY_TARGET_UNCONFIGURED", "SERVICE_API", apiId,
+                                "Intento de entrega sin mecanismo destino autorizado (PV-03/PV-04)", null,
+                                "{\"correlationId\":\"" + correlationId + "\",\"idempotencyKey\":\"" + idempKey + "\"}", null);
+                        return Response.status(501)
+                                .header("X-Correlation-Id", correlationId)
+                                .entity(Map.of(
+                                        "error", "El mecanismo oficial de entrega en el sistema destino aun no ha sido autorizado ni configurado (PV-03/PV-04)",
+                                        "status", "TARGET_UNCONFIGURED",
+                                        "correlationId", correlationId
+                                )).build();
+                    }
+
                     String payloadJson = objectMapper.writeValueAsString(payload);
                     String payloadSha256 = sha256Hex(payloadJson);
                     String entityRef = firstNonBlank(payload, "ius", "iuc", "expedienteId", "entityReference");
                     String instrRef = firstNonBlank(payload, "instrumentoId", "instrumentReference", "radicado");
+                    String eventStage = delCfg.path("eventStage").asText("APOYO_TECNICO_ENTREGADO");
 
-                    // RT-05: Check existing delivery receipt
-                    String existingId = null;
-                    int prevAttempts = 0;
-                    try (PreparedStatement chk = ctrl.prepareStatement(
-                            "SELECT id, status, attempt_count, receipt_sha256, external_reference, event_stage, confirmed_at FROM nx_delivery_receipt WHERE api_id = ? AND idempotency_key = ?")) {
-                        chk.setString(1, apiId);
-                        chk.setString(2, idempKey);
-                        try (ResultSet crs = chk.executeQuery()) {
-                            if (crs.next()) {
-                                existingId = crs.getString("id");
-                                prevAttempts = crs.getInt("attempt_count");
-                                if ("DELIVERED".equals(crs.getString("status"))) {
-                                    auditService.record(orgId, "gateway", "DELIVERY_DUPLICATE_BLOCKED", "SERVICE_API", apiId,
+                    // RT-05: Atomically claim idempotency slot before calling external target to prevent concurrent duplicates
+                    String receiptId = "rcpt-" + UUID.randomUUID().toString().substring(0, 12);
+                    int attempt = 1;
+                    String initSha = sha256Hex(receiptId + "|" + apiId + "|" + idempKey + "|IN_PROGRESS");
+                    int claimed;
+                    try (PreparedStatement claimPs = ctrl.prepareStatement("""
+                            INSERT INTO nx_delivery_receipt
+                            (id, org_id, api_id, idempotency_key, correlation_id, entity_reference, instrument_reference,
+                             status, attempt_count, payload_sha256, receipt_sha256, event_stage, updated_at)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, 'IN_PROGRESS', 1, ?, ?, ?, NOW())
+                            ON CONFLICT (api_id, idempotency_key) DO NOTHING
+                            """)) {
+                        claimPs.setString(1, receiptId);
+                        claimPs.setString(2, orgId);
+                        claimPs.setString(3, apiId);
+                        claimPs.setString(4, idempKey);
+                        claimPs.setString(5, correlationId);
+                        claimPs.setString(6, entityRef);
+                        claimPs.setString(7, instrRef);
+                        claimPs.setString(8, payloadSha256);
+                        claimPs.setString(9, initSha);
+                        claimPs.setString(10, eventStage);
+                        claimed = claimPs.executeUpdate();
+                    }
+
+                    if (claimed == 0) {
+                        try (PreparedStatement chk = ctrl.prepareStatement(
+                                "SELECT id, status, attempt_count, payload_sha256, receipt_sha256, external_reference, event_stage, confirmed_at FROM nx_delivery_receipt WHERE api_id = ? AND idempotency_key = ?")) {
+                            chk.setString(1, apiId);
+                            chk.setString(2, idempKey);
+                            try (ResultSet crs = chk.executeQuery()) {
+                                if (!crs.next()) {
+                                    return Response.status(Response.Status.CONFLICT)
+                                            .header("X-Correlation-Id", correlationId)
+                                            .entity(Map.of("error", "Conflicto de concurrencia en clave de idempotencia; reintente", "code", "DELIVERY_CONFLICT", "retryable", true, "correlationId", correlationId)).build();
+                                }
+                                String existingId = crs.getString("id");
+                                String existingStatus = crs.getString("status");
+                                String existingPayloadSha = crs.getString("payload_sha256");
+                                int prevAttempts = crs.getInt("attempt_count");
+                                if (existingPayloadSha != null && !existingPayloadSha.equals(payloadSha256)) {
+                                    auditService.record(orgId, caller.callerId(), "DELIVERY_PAYLOAD_MISMATCH", "SERVICE_API", apiId,
+                                            "Clave de idempotencia reutilizada con payload diferente (" + idempKey + ")", null,
+                                            "{\"receiptId\":\"" + existingId + "\",\"correlationId\":\"" + correlationId + "\"}", null);
+                                    return Response.status(Response.Status.CONFLICT)
+                                            .header("X-Correlation-Id", correlationId)
+                                            .entity(Map.of(
+                                                    "error", "La clave X-Idempotency-Key ya fue usada con un documento o contenido distinto (RT-05)",
+                                                    "code", "IDEMPOTENCY_KEY_PAYLOAD_MISMATCH",
+                                                    "receiptId", existingId,
+                                                    "correlationId", correlationId
+                                            )).build();
+                                }
+                                if ("DELIVERED".equals(existingStatus)) {
+                                    auditService.record(orgId, caller.callerId(), "DELIVERY_DUPLICATE_BLOCKED", "SERVICE_API", apiId,
                                             "Entrega duplicada bloqueada por RT-05 (" + idempKey + ")", null,
                                             "{\"receiptId\":\"" + existingId + "\",\"correlationId\":\"" + correlationId + "\"}", null);
                                     Map<String, Object> dupResp = new LinkedHashMap<>();
@@ -772,28 +830,36 @@ public class ApiFactoryResource {
                                     dupResp.put("message", "Entrega ya confirmada previamente; incorporacion duplicada evitada (RT-05)");
                                     return Response.ok(dupResp).header("X-Correlation-Id", correlationId).build();
                                 }
+                                if ("IN_PROGRESS".equals(existingStatus)) {
+                                    return Response.status(Response.Status.CONFLICT)
+                                            .header("X-Correlation-Id", correlationId)
+                                            .entity(Map.of(
+                                                    "error", "Ya existe una entrega en curso para esta clave X-Idempotency-Key; espere antes de reintentar (RT-05)",
+                                                    "code", "DELIVERY_IN_PROGRESS",
+                                                    "retryable", true,
+                                                    "receiptId", existingId,
+                                                    "correlationId", correlationId
+                                            )).build();
+                                }
+                                // Existing status is FAILED with matching payload: atomically claim retry
+                                try (PreparedStatement retryPs = ctrl.prepareStatement(
+                                        "UPDATE nx_delivery_receipt SET status = 'IN_PROGRESS', attempt_count = attempt_count + 1, correlation_id = ?, updated_at = NOW() WHERE api_id = ? AND idempotency_key = ? AND status = 'FAILED' AND payload_sha256 = ?")) {
+                                    retryPs.setString(1, correlationId);
+                                    retryPs.setString(2, apiId);
+                                    retryPs.setString(3, idempKey);
+                                    retryPs.setString(4, payloadSha256);
+                                    if (retryPs.executeUpdate() == 0) {
+                                        return Response.status(Response.Status.CONFLICT)
+                                                .header("X-Correlation-Id", correlationId)
+                                                .entity(Map.of("error", "Entrega en curso por otra solicitud concurrente", "code", "DELIVERY_IN_PROGRESS", "retryable", true, "correlationId", correlationId)).build();
+                                    }
+                                }
+                                receiptId = existingId;
+                                attempt = prevAttempts + 1;
                             }
                         }
                     }
 
-                    JsonNode delCfg = desc.path("deliveryConfig");
-                    String delMode = delCfg.path("mode").asText("UNCONFIGURED").toUpperCase();
-                    if ("UNCONFIGURED".equals(delMode)) {
-                        auditService.record(orgId, "gateway", "DELIVERY_TARGET_UNCONFIGURED", "SERVICE_API", apiId,
-                                "Intento de entrega sin mecanismo destino autorizado (PV-03/PV-04)", null,
-                                "{\"correlationId\":\"" + correlationId + "\",\"idempotencyKey\":\"" + idempKey + "\"}", null);
-                        return Response.status(501)
-                                .header("X-Correlation-Id", correlationId)
-                                .entity(Map.of(
-                                        "error", "El mecanismo oficial de entrega en el sistema destino aun no ha sido autorizado ni configurado (PV-03/PV-04)",
-                                        "status", "TARGET_UNCONFIGURED",
-                                        "correlationId", correlationId
-                                )).build();
-                    }
-
-                    String receiptId = existingId != null ? existingId : "rcpt-" + UUID.randomUUID().toString().substring(0, 12);
-                    int attempt = prevAttempts + 1;
-                    String eventStage = delCfg.path("eventStage").asText("APOYO_TECNICO_ENTREGADO");
                     String externalRef = null;
                     String targetRespJson = null;
 
@@ -802,7 +868,7 @@ public class ApiFactoryResource {
                             externalRef = executeJdbcInsertDelivery(ctrl, connType, srcCfg, delCfg, payload, idempKey, correlationId);
                             targetRespJson = "{\"mode\":\"JDBC_INSERT\",\"externalReference\":\"" + externalRef + "\"}";
                         } else if ("JDBC_PROCEDURE".equals(delMode)) {
-                            externalRef = executeJdbcProcedureDelivery(ctrl, connType, srcCfg, delCfg, payload);
+                            externalRef = executeJdbcProcedureDelivery(ctrl, connType, srcCfg, delCfg, payload, idempKey, correlationId);
                             targetRespJson = "{\"mode\":\"JDBC_PROCEDURE\",\"externalReference\":\"" + externalRef + "\"}";
                         } else if ("REST_POST".equals(delMode)) {
                             String targetUrl = delCfg.path("targetUrl").asText(srcCfg.path("baseUrl").asText(""));
@@ -820,8 +886,8 @@ public class ApiFactoryResource {
                                     .POST(HttpRequest.BodyPublishers.ofString(payloadJson, StandardCharsets.UTF_8))
                                     .build();
                             HttpResponse<String> hresp = hc.send(hreq, HttpResponse.BodyHandlers.ofString());
-                            if (hresp.statusCode() >= 400) {
-                                throw new IllegalStateException("Sistema destino respondio HTTP " + hresp.statusCode());
+                            if (hresp.statusCode() < 200 || hresp.statusCode() >= 300) {
+                                throw new IllegalStateException("Sistema destino respondio HTTP " + hresp.statusCode() + " (se requiere 2xx)");
                             }
                             externalRef = "HTTP-" + hresp.statusCode();
                             targetRespJson = hresp.body() != null && hresp.body().length() <= 4000 ? hresp.body() : "{\"status\":" + hresp.statusCode() + "}";
@@ -1075,7 +1141,7 @@ public class ApiFactoryResource {
     }
 
     private String executeJdbcProcedureDelivery(Connection ctrl, String connType, JsonNode srcCfg, JsonNode delCfg,
-                                                Map<String, Object> payload) throws Exception {
+                                                Map<String, Object> payload, String idempKey, String correlationId) throws Exception {
         String schema = delCfg.path("schemaName").asText("").trim();
         String proc = delCfg.path("procedureName").asText("").trim();
         if (!SAFE_IDENT.matcher(proc).matches() || (!schema.isEmpty() && !SAFE_IDENT.matcher(schema).matches())) {
@@ -1093,7 +1159,15 @@ public class ApiFactoryResource {
                 srcCfg.path("username").asText(""), srcCfg.path("password").asText(""));
              CallableStatement cs = target.prepareCall(callSql)) {
             for (int i = 0; i < paramOrder.size(); i++) {
-                Object v = payload.get(paramOrder.get(i));
+                String pName = paramOrder.get(i).trim();
+                Object v;
+                if ("$idempotencyKey".equals(pName) || ("idempotencyKey".equals(pName) && !payload.containsKey("idempotencyKey"))) {
+                    v = idempKey;
+                } else if ("$correlationId".equals(pName) || ("correlationId".equals(pName) && !payload.containsKey("correlationId"))) {
+                    v = correlationId;
+                } else {
+                    v = payload.get(pName);
+                }
                 if (v == null) cs.setNull(i + 1, Types.VARCHAR);
                 else cs.setObject(i + 1, v);
             }
